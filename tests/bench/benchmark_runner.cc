@@ -529,7 +529,7 @@ class InProcessCluster {
 
  private:
   Status WaitForLeader() {
-    const auto deadline = Clock::now() + std::chrono::seconds(20);
+    const auto deadline = Clock::now() + std::chrono::seconds(30);
     uint32_t stable_leader = 0;
     uint64_t stable_term = 0;
     Clock::time_point stable_since{};

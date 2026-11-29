@@ -438,11 +438,11 @@ ctest --test-dir build-tsan --output-on-failure
   同时修正测试中过紧的 Leader 等待与选举窗口，避免把 Sanitizer 调度开销误判为
   业务失败。相关并发套件重复 10–50 轮通过，Debug、ASan/UBSan、TSan 均稳定。
 
-### [ ] F6.3 多线程压测工具与性能优化对比报告
+### [x] F6.3 多线程压测工具与性能优化对比报告
 
 - **目标**：先补齐压测所需的接口和运行时开关，再用真实三节点集群量化 QPS、P50 / P99 / P999 延迟和优化幅度。
 - **文件位置**：`tests/bench/kv_bench.cc`、`tests/bench/benchmark_support.*`、`tests/benchmark_support_test.cc`、`docs/bench/README.md`
-- **当前进度**：F6.3.1 至 F6.3.6 已完成；F6.3.7 未开始。当前不执行正式性能压测。
+- **当前进度**：F6.3.1 至 F6.3.7 全部完成。
 - **总体验收**：
   - 分别跑 **100% Put**、**100% ReadIndex Get**、**70% 读 / 30% 写混合**、**Scan** 四组基础负载，统计 **QPS、P50 / P99 / P999 延迟、失败数**。
   - 对比 **本地读**、**Raft 日志读**、**ReadIndex** 三种读模式。
@@ -580,7 +580,7 @@ ctest --test-dir build-tsan --output-on-failure
   生命周期、预置数据、warmup、固定窗口测量、重复试验和结果汇总。小型进程内集群测试
   已覆盖 `get-missing` 的 NotFound 成功语义。
 
-#### [ ] F6.3.7 性能执行、perf 分析与报告
+#### [x] F6.3.7 性能执行、perf 分析与报告
 
 - **目标**：产出可复核的基准数据和优化结论，不把测试调度误差当作性能提升。
 - **文件位置**：`docs/bench/README.md`、`Feature Record.md`、`AiRecord/changes/`、`AiRecord/diffs/`
@@ -591,6 +591,27 @@ ctest --test-dir build-tsan --output-on-failure
   - 文档明确说明本地读、Raft 日志读和 ReadIndex 的语义差异，不能把三种读模式混称为线性一致读。
   - 文档明确 `get-missing` 的 NotFound 成功语义，以及进程内/外部模式、Zipf 偏斜参数和 fresh-data-dir 对结果可比性的影响。
   - 完成后更新 Feature Record、模块文档和 AiRecord；未完成项保持 `[ ]`。
+- **实现补充**：
+  - 新增 `docs/bench/benchmark-profile.conf`，固定 Release 三节点、500 Key、
+    4 客户端、5 秒窗口和 800–1200 ms 选举窗口；默认 150–300 ms 窗口下的写入
+    Timeout 样本单独保留，不混入正式中位数。
+  - 四组基础负载各完成 3 次独立空目录试验，全部成功：Put 中位 78.90 QPS，
+    ReadIndex Get 118.01 QPS，70/30 混合 73.08 QPS，Scan 117.59 QPS。
+  - 三种读路径：本地读 42,627.9 QPS，Raft 日志读 76.50 QPS，ReadIndex
+    118.01 QPS；本地读可能陈旧，后两者包含不同共识屏障。
+  - 2,000 Key `get-missing` A/B 中，Bloom 开启相对关闭低 1.46%；当前页缓存
+    命中场景没有收益。
+  - 4 客户端 Group Commit 相对逐条 fsync 低 2.05%；16 客户端压力样本出现一次
+    写 Timeout，作为稳定性边界保留，不作为有效 A/B。
+  - gprof 定位并修复每次 AppendEntries 全量扫描日志重建配置的 O(n²) 热点。
+    常规追加只扫描新增后缀，截断时才全量重建；同一 30 秒 mixed 采样中
+    `EntryAt` 从约 98.5 万次降到 7,854 次，`Crc32` 从约 107 万次降到 55,969 次。
+    最终 mixed 中位 QPS 从 66.91 提升到 73.08，提升 9.22%。
+  - 使用规定的 `perf record -F 99 -g -p <pid> -- sleep 30` 完成 97 个样本采集，
+    无丢失；用户态无单一主导热点，剩余开销集中在 epoll/futex 等待、TCP 发送和
+    fsync。内核无 vmlinux，内核地址不做函数级归因。
+  - Debug 的 Raft 与快照测试 60/60、Release 的 Benchmark/Raft/Snapshot
+    69/69 通过；ASan/UBSan 25/25；TSan 25/25。
 
 ---
 

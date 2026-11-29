@@ -309,6 +309,53 @@ class Cluster {
     return LeaderId().value();
   }
 
+  uint32_t WaitStableLeader(
+      std::chrono::milliseconds timeout = 5s,
+      std::chrono::milliseconds stable_for = 100ms) {
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    uint32_t stable_leader = 0;
+    uint64_t stable_term = 0;
+    std::chrono::steady_clock::time_point stable_since{};
+    while (std::chrono::steady_clock::now() < deadline) {
+      network_->AdvanceBy(1ms);
+      std::this_thread::sleep_for(1ms);
+      const std::optional<uint32_t> leader = LeaderId();
+      bool consistent = leader.has_value();
+      uint64_t term = 0;
+      if (consistent) {
+        term = Node(*leader)->GetStatus().current_term;
+        for (size_t node_id = 1; node_id < nodes_.size(); ++node_id) {
+          if (nodes_[node_id] == nullptr) {
+            continue;
+          }
+          const RaftNodeStatus status =
+              nodes_[node_id]->GetStatus();
+          if (status.leader_id != *leader ||
+              status.current_term != term) {
+            consistent = false;
+            break;
+          }
+        }
+      }
+      if (!consistent) {
+        stable_leader = 0;
+        stable_term = 0;
+        continue;
+      }
+      if (stable_leader == *leader && stable_term == term) {
+        if (std::chrono::steady_clock::now() - stable_since >=
+            stable_for) {
+          return *leader;
+        }
+      } else {
+        stable_leader = *leader;
+        stable_term = term;
+        stable_since = std::chrono::steady_clock::now();
+      }
+    }
+    throw std::runtime_error("cluster did not get a stable leader");
+  }
+
   Status Propose(uint32_t node_id, const std::string& command) {
     auto completion = std::make_shared<Completion>();
     Status post_status = Node(node_id)->PostEvent(ProposeEvent{
@@ -434,10 +481,27 @@ TEST(RaftConfChangeTest, RejectsInvalidConfigurationChanges) {
   EXPECT_EQ(cluster.LeaderId(), leader_id);
 }
 
+TEST(RaftConfChangeTest, ConfigurationIndexTracksNormalAppend) {
+  ClusterOptions options;
+  options.election_timeout_min_ms = 800;
+  options.election_timeout_max_ms = 1200;
+  Cluster cluster(options);
+  const uint32_t leader_id = cluster.WaitStableLeader(10s);
+
+  ASSERT_TRUE(cluster.Propose(leader_id, "normal-append").ok());
+  const RaftNodeStatus status =
+      cluster.Node(leader_id)->GetStatus();
+  EXPECT_EQ(status.configuration_index, status.last_log_index);
+}
+
 TEST(RaftConfChangeTest, RejectsSecondUncommittedChange) {
   Cluster cluster(ClusterOptions{});
   const uint32_t leader_id = cluster.WaitLeader();
+  cluster.network()->AdvanceBy(50ms);
+  std::this_thread::sleep_for(5ms);
   cluster.network()->DropNode(leader_id);
+  const uint64_t first_index =
+      cluster.Node(leader_id)->GetStatus().last_log_index + 1;
 
   auto first = std::make_shared<Completion>();
   proto::ConfChange add_four;
@@ -449,6 +513,10 @@ TEST(RaftConfChangeTest, RejectsSecondUncommittedChange) {
           [first](Status status) {
             first->Set(std::move(status));
           }}).ok());
+  ASSERT_TRUE(cluster.DriveUntil([&] {
+    return cluster.Node(leader_id)->GetStatus().last_log_index >=
+           first_index;
+  }));
 
   Status second_status = cluster.ProposeConfChange(
       leader_id, proto::CONF_CHANGE_ADD_NODE, 5);
@@ -556,8 +624,11 @@ TEST(RaftConfChangeTest, AddsNodesCatchesUpAndParticipatesInElection) {
 }
 
 TEST(RaftConfChangeTest, RemovingLeaderStepsDownAfterCommit) {
-  Cluster cluster(ClusterOptions{});
-  const uint32_t leader_id = cluster.WaitLeader();
+  ClusterOptions options;
+  options.election_timeout_min_ms = 800;
+  options.election_timeout_max_ms = 1200;
+  Cluster cluster(options);
+  const uint32_t leader_id = cluster.WaitStableLeader(10s);
 
   ASSERT_TRUE(cluster.ProposeConfChange(
                   leader_id, proto::CONF_CHANGE_REMOVE_NODE,

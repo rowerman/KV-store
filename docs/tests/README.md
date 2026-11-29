@@ -30,3 +30,19 @@ ctest --preset tsan --output-on-failure
 - 并发套件应重复运行；超时或短命 Leader 失败应先检查测试配置是否覆盖了
   Sanitizer 下的调度开销。
 
+## F6.3.7 受影响范围回归
+
+Raft 配置增量维护修复后的执行结果：
+
+- Debug：`Raft`、`Snapshot` 相关 60/60 通过。
+- Release：`Benchmark`、`Raft`、`Snapshot` 相关 69/69 通过。
+- ASan/UBSan：RaftNode、Replication、Group Commit、ConfChange 和
+  BenchmarkRunner 25/25 通过。
+- TSan：同一范围 25/25 通过；配置隔离用例额外连续 20 轮通过，
+  BenchmarkRunner 连续 3 轮通过。
+- ASan 下移除 Leader 用例连续 10 轮、Release 下配置索引用例连续 10 轮通过。
+- Release 基准参数、统计和运行器 9/9 通过。
+- Sanitizer 偶发失败已通过消除测试前未完成的模拟网络事件、等待 Leader 与任期
+  稳定后再提案、放宽基准启动等待到 30 秒修复，不是通过关闭 Sanitizer 或跳过
+  断言处理。
+

@@ -686,6 +686,7 @@ struct RaftNode::Impl {
       uint64_t target_index,
       RaftConfiguration* configuration) const;
   Status RebuildCurrentConfiguration();
+  Status AdvanceCurrentConfiguration();
   void MarkConfigurationCommitted();
   Status StepDownAfterSelfRemoval();
   Status HasUncommittedConfChange(bool* pending) const;
@@ -709,7 +710,7 @@ struct RaftNode::Impl {
       proto::AppendEntriesResponse* response) const;
   Status RepairFollowerLog(
       const proto::AppendEntriesRequest& request,
-      uint64_t* matched_index);
+      uint64_t* matched_index, bool* log_replaced);
   Status AdvanceCommitIndex(uint64_t candidate_index);
   Status ApplyCommitted();
   Status RetryPeerAfterConflict(
@@ -1436,6 +1437,54 @@ Status RaftNode::Impl::RebuildCurrentConfiguration() {
   return Status::OK();
 }
 
+Status RaftNode::Impl::AdvanceCurrentConfiguration() {
+  const uint64_t last_index = log->LastIndex();
+  if (configuration_.index > last_index) {
+    return RebuildCurrentConfiguration();
+  }
+  if (configuration_.index == last_index) {
+    MarkConfigurationCommitted();
+    return Status::OK();
+  }
+  MarkConfigurationCommitted();
+
+  // 常规追加只扫描新增日志，避免每批复制都从头重建配置。
+  for (uint64_t index = configuration_.index + 1;
+       index <= last_index; ++index) {
+    proto::LogEntry entry;
+    Status status = log->EntryAt(index, &entry);
+    if (!status.ok()) {
+      return status;
+    }
+    if (entry.entry_type() == proto::ENTRY_TYPE_CONF_CHANGE) {
+      if (uncommitted_conf_change_index_.has_value()) {
+        return Status::Corruption(
+            "raft has multiple uncommitted configuration changes");
+      }
+      proto::ConfChange change;
+      status = DecodeConfChangePayload(entry.payload(), &change);
+      if (!status.ok()) {
+        return status;
+      }
+      RaftConfiguration updated = configuration_;
+      status = ApplyConfChange(change, index, &updated);
+      if (!status.ok()) {
+        return Status::Corruption(status.message());
+      }
+      transitional_voters_ = configuration_.voters;
+      configuration_ = std::move(updated);
+      uncommitted_conf_change_index_ = index;
+    } else {
+      configuration_.index = index;
+    }
+    if (index == std::numeric_limits<uint64_t>::max()) {
+      break;
+    }
+  }
+  MarkConfigurationCommitted();
+  return Status::OK();
+}
+
 void RaftNode::Impl::MarkConfigurationCommitted() {
   if (!uncommitted_conf_change_index_.has_value() ||
       *uncommitted_conf_change_index_ > commit_index) {
@@ -1513,6 +1562,7 @@ Status RaftNode::Impl::AppendNoop() {
   if (!status.ok()) {
     return status;
   }
+  configuration_.index = log->LastIndex();
   PublishStatus();
   return Status::OK();
 }
@@ -1583,6 +1633,7 @@ Status RaftNode::Impl::HandleSinglePropose(
     }
     return status;
   }
+  configuration_.index = index;
 
   if (event.done != nullptr) {
     pending_proposals_[index] = event.done;
@@ -1653,6 +1704,7 @@ Status RaftNode::Impl::FlushGroupCommit() {
     }
     return status;
   }
+  configuration_.index = index;
 
   index = last_index;
   for (PendingGroupProposal& proposal : pending) {
@@ -1897,6 +1949,7 @@ Status RaftNode::Impl::HandleRaftLogRead(
     }
     return status;
   }
+  configuration_.index = index;
 
   PendingLogRead pending;
   pending.deadline =
@@ -2309,11 +2362,16 @@ Status RaftNode::Impl::BuildConflictResponse(
 
 Status RaftNode::Impl::RepairFollowerLog(
     const proto::AppendEntriesRequest& request,
-    uint64_t* matched_index) {
+    uint64_t* matched_index, bool* log_replaced) {
   if (matched_index == nullptr) {
     return Status::InvalidArgument(
         "append entries match output is null");
   }
+  if (log_replaced == nullptr) {
+    return Status::InvalidArgument(
+        "append entries replacement output is null");
+  }
+  *log_replaced = false;
   if (request.entries_size() == 0) {
     *matched_index = request.prev_log_index();
     return Status::OK();
@@ -2344,6 +2402,7 @@ Status RaftNode::Impl::RepairFollowerLog(
     if (!status.ok()) {
       return status;
     }
+    *log_replaced = true;
     append_from = static_cast<size_t>(index);
     break;
   }
@@ -3131,13 +3190,17 @@ Status RaftNode::Impl::OnAppendEntriesRequest(
   }
 
   uint64_t matched_index = 0;
-  status = RepairFollowerLog(event.request, &matched_index);
+  bool log_replaced = false;
+  status = RepairFollowerLog(
+      event.request, &matched_index, &log_replaced);
   if (!status.ok()) {
     complete(status, false);
     return status;
   }
   if (event.request.entries_size() > 0) {
-    status = RebuildCurrentConfiguration();
+    status = log_replaced
+                 ? RebuildCurrentConfiguration()
+                 : AdvanceCurrentConfiguration();
     if (!status.ok()) {
       complete(status, false);
       return status;

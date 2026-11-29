@@ -127,6 +127,10 @@
 - Follower 在接收配置日志后重建 voters；后缀被覆盖时重新扫描快照之后的日志并
   恢复配置。未提交的移除自身变更会保留旧 voters 作为过渡，允许原 Leader 完成
   提交后的收官请求。
+- 常规 AppendEntries 只在当前 `configuration_index` 之后增量扫描新增日志；只有
+  本地后缀被截断或配置索引超过日志末端时才全量重建。Leader 的普通追加、
+  Group Commit、No-Op 和 Raft 日志读屏障也会同步推进 `configuration_index`，
+  避免每次复制都重复 CRC 解码整段历史日志。
 - 本地快照目录通过 `raft_conf.bin` 保存快照 index 对应的 voters；
   `InstallSnapshotRequest.voters` 在分块间必须一致且包含发送 Leader。启动安装
   事务时同时恢复状态机、RaftLog 边界和投票配置。
