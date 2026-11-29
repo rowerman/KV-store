@@ -22,6 +22,11 @@ inline constexpr size_t kSSTableMaxBlockSize =
     64U * 1024U * 1024U;
 inline constexpr uint64_t kSSTableMagic = 0x3154535353564B52ULL;
 
+struct SSTableBuilderOptions {
+  bool enable_bloom_filter = true;
+  size_t block_size = kSSTableBlockSize;
+};
+
 // 单个 SSTable 内某个用户 Key 的最新内部版本。
 struct SSTableLookupResult {
   InternalKey key;
@@ -31,9 +36,10 @@ struct SSTableLookupResult {
 // 构建不可变 SSTable 文件，输入 InternalKey 必须严格递增。
 class SSTableBuilder {
  public:
-  explicit SSTableBuilder(
-      std::string path,
-      size_t block_size = kSSTableBlockSize);
+  explicit SSTableBuilder(std::string path);
+  SSTableBuilder(std::string path,
+                 SSTableBuilderOptions options);
+  SSTableBuilder(std::string path, size_t block_size);
   ~SSTableBuilder();
 
   SSTableBuilder(const SSTableBuilder&) = delete;
@@ -67,6 +73,7 @@ class SSTableReader {
   std::unique_ptr<Iterator> NewIterator() const;
 
   uint64_t EntryCount() const;
+  bool HasBloomFilter() const;
   const std::string& path() const;
 
  private:

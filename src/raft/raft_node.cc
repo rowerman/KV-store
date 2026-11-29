@@ -672,6 +672,10 @@ struct RaftNode::Impl {
   Status ReplicateToPeer(uint32_t peer_id);
   Status AppendNoop();
   Status HandlePropose(const ProposeEvent& event);
+  Status HandleSinglePropose(const ProposeEvent& event);
+  Status FlushGroupCommit();
+  void FailPendingGroupCommit(const Status& status);
+  bool GroupCommitDeadlineReached(Clock::time_point now) const;
   Status HandleProposeConfChange(
       const ProposeConfChangeEvent& event);
   Status AdvanceLeaderCommit();
@@ -686,6 +690,7 @@ struct RaftNode::Impl {
   Status StepDownAfterSelfRemoval();
   Status HasUncommittedConfChange(bool* pending) const;
   Status HandleReadIndex(const ReadIndexEvent& event);
+  Status HandleRaftLogRead(const RaftLogReadEvent& event);
   Status StartPendingReads();
   Status SendReadIndexHeartbeat(
       uint64_t read_ctx_id, uint64_t read_index);
@@ -694,6 +699,7 @@ struct RaftNode::Impl {
       const proto::AppendEntriesResponse& response);
   void TryCompletePendingReads();
   void ExpirePendingReads(Clock::time_point now);
+  void ExpirePendingLogReads(Clock::time_point now);
   void FailPendingReads(const Status& status);
   Status HasCommittedEntryInCurrentTerm(bool* committed) const;
   Status ValidateAppendEntries(
@@ -846,6 +852,16 @@ struct RaftNode::Impl {
     bool started = false;
   };
 
+  struct PendingLogRead {
+    Clock::time_point deadline{};
+    ReadIndexCallback done;
+  };
+
+  struct PendingGroupProposal {
+    std::string command;
+    ProposeCallback done;
+  };
+
   struct PendingConfChange {
     uint64_t index = 0;
     ConfChangeCallback done;
@@ -872,6 +888,9 @@ struct RaftNode::Impl {
   std::unordered_map<uint32_t, PeerReplicationState> replication_;
   std::map<uint64_t, ProposeCallback> pending_proposals_;
   std::map<uint64_t, PendingRead> pending_reads_;
+  std::map<uint64_t, PendingLogRead> pending_log_reads_;
+  std::vector<PendingGroupProposal> pending_group_commit_;
+  Clock::time_point group_commit_deadline_{};
   std::optional<LocalSnapshot> local_snapshot_;
   std::optional<IncomingSnapshot> incoming_snapshot_;
   std::optional<PendingConfChange> pending_conf_change_;
@@ -1505,6 +1524,40 @@ Status RaftNode::Impl::HandlePropose(const ProposeEvent& event) {
     }
     return Status::OK();
   }
+  if (!options.group_commit_enabled) {
+    return HandleSinglePropose(event);
+  }
+  const uint64_t last_index = log->LastIndex();
+  if (last_index >=
+          std::numeric_limits<uint64_t>::max() - 1 ||
+      pending_group_commit_.size() >
+          std::numeric_limits<uint64_t>::max() -
+              2 - last_index) {
+    const Status status =
+        Status::Corruption("raft log index is exhausted");
+    if (event.done != nullptr) {
+      event.done(status);
+    }
+    return status;
+  }
+
+  if (pending_group_commit_.empty()) {
+    group_commit_deadline_ =
+        Clock::now() +
+        std::chrono::microseconds(
+            options.group_commit_max_delay_us);
+  }
+  pending_group_commit_.push_back(
+      PendingGroupProposal{event.command, event.done});
+  if (pending_group_commit_.size() >=
+      options.group_commit_max_entries) {
+    return FlushGroupCommit();
+  }
+  return Status::OK();
+}
+
+Status RaftNode::Impl::HandleSinglePropose(
+    const ProposeEvent& event) {
   if (log->LastIndex() >=
       std::numeric_limits<uint64_t>::max() - 1) {
     const Status status =
@@ -1547,7 +1600,95 @@ Status RaftNode::Impl::HandlePropose(const ProposeEvent& event) {
   return AdvanceLeaderCommit();
 }
 
+bool RaftNode::Impl::GroupCommitDeadlineReached(
+    Clock::time_point now) const {
+  return !pending_group_commit_.empty() &&
+         now >= group_commit_deadline_;
+}
+
+Status RaftNode::Impl::FlushGroupCommit() {
+  if (pending_group_commit_.empty()) {
+    return Status::OK();
+  }
+  if (role != Role::kLeader) {
+    FailPendingGroupCommit(
+        Status::NotLeader("raft leader stepped down"));
+    return Status::OK();
+  }
+
+  const uint64_t last_index = log->LastIndex();
+  if (pending_group_commit_.size() >
+      std::numeric_limits<uint64_t>::max() -
+          1 - last_index) {
+    const Status status =
+        Status::Corruption("raft log index is exhausted");
+    FailPendingGroupCommit(status);
+    return status;
+  }
+
+  std::vector<PendingGroupProposal> pending =
+      std::move(pending_group_commit_);
+  pending_group_commit_.clear();
+  group_commit_deadline_ = Clock::time_point{};
+
+  std::vector<proto::LogEntry> entries;
+  entries.reserve(pending.size());
+  uint64_t index = last_index;
+  for (PendingGroupProposal& proposal : pending) {
+    ++index;
+    proto::LogEntry entry;
+    entry.set_term(current_term);
+    entry.set_index(index);
+    entry.set_entry_type(proto::ENTRY_TYPE_NORMAL);
+    entry.set_payload(std::move(proposal.command));
+    entries.push_back(std::move(entry));
+  }
+
+  Status status = log->Append(std::move(entries));
+  if (!status.ok()) {
+    for (PendingGroupProposal& proposal : pending) {
+      if (proposal.done != nullptr) {
+        proposal.done(status);
+      }
+    }
+    return status;
+  }
+
+  index = last_index;
+  for (PendingGroupProposal& proposal : pending) {
+    ++index;
+    if (proposal.done != nullptr) {
+      pending_proposals_[index] = std::move(proposal.done);
+    }
+  }
+  PublishStatus();
+  for (uint32_t peer_id : configuration_.voters) {
+    if (peer_id == options.node_id) {
+      continue;
+    }
+    status = ReplicateToPeer(peer_id);
+    if (!status.ok()) {
+      return status;
+    }
+  }
+  return AdvanceLeaderCommit();
+}
+
+void RaftNode::Impl::FailPendingGroupCommit(
+    const Status& status) {
+  std::vector<PendingGroupProposal> pending =
+      std::move(pending_group_commit_);
+  pending_group_commit_.clear();
+  group_commit_deadline_ = Clock::time_point{};
+  for (PendingGroupProposal& proposal : pending) {
+    if (proposal.done != nullptr) {
+      proposal.done(status);
+    }
+  }
+}
+
 void RaftNode::Impl::FailPendingProposals(const Status& status) {
+  FailPendingGroupCommit(status);
   std::map<uint64_t, ProposeCallback> pending =
       std::move(pending_proposals_);
   pending_proposals_.clear();
@@ -1724,6 +1865,58 @@ Status RaftNode::Impl::HandleReadIndex(
   return Status::OK();
 }
 
+Status RaftNode::Impl::HandleRaftLogRead(
+    const RaftLogReadEvent& event) {
+  if (role != Role::kLeader) {
+    if (event.done != nullptr) {
+      event.done(Status::NotLeader("raft node is not leader"));
+    }
+    return Status::OK();
+  }
+  if (log->LastIndex() >=
+      std::numeric_limits<uint64_t>::max() - 1) {
+    const Status status =
+        Status::Corruption("raft log index is exhausted");
+    if (event.done != nullptr) {
+      event.done(status);
+    }
+    return status;
+  }
+
+  proto::LogEntry entry;
+  entry.set_term(current_term);
+  entry.set_index(log->LastIndex() + 1);
+  entry.set_entry_type(proto::ENTRY_TYPE_NO_OP);
+  const uint64_t index = entry.index();
+  std::vector<proto::LogEntry> entries;
+  entries.push_back(std::move(entry));
+  Status status = log->Append(std::move(entries));
+  if (!status.ok()) {
+    if (event.done != nullptr) {
+      event.done(status);
+    }
+    return status;
+  }
+
+  PendingLogRead pending;
+  pending.deadline =
+      Clock::now() +
+      std::chrono::milliseconds(options.raft_log_read_timeout_ms);
+  pending.done = event.done;
+  pending_log_reads_.emplace(index, std::move(pending));
+  PublishStatus();
+  for (uint32_t peer_id : configuration_.voters) {
+    if (peer_id == options.node_id) {
+      continue;
+    }
+    status = ReplicateToPeer(peer_id);
+    if (!status.ok()) {
+      return status;
+    }
+  }
+  return AdvanceLeaderCommit();
+}
+
 Status RaftNode::Impl::StartPendingReads() {
   if (role != Role::kLeader) {
     return Status::OK();
@@ -1856,11 +2049,41 @@ void RaftNode::Impl::ExpirePendingReads(Clock::time_point now) {
   }
 }
 
+void RaftNode::Impl::ExpirePendingLogReads(
+    Clock::time_point now) {
+  std::vector<ReadIndexCallback> expired;
+  for (auto iterator = pending_log_reads_.begin();
+       iterator != pending_log_reads_.end();) {
+    if (now < iterator->second.deadline) {
+      ++iterator;
+      continue;
+    }
+    expired.push_back(std::move(iterator->second.done));
+    iterator = pending_log_reads_.erase(iterator);
+  }
+  const Status status =
+      Status::Timeout("raft log read timed out");
+  for (ReadIndexCallback& done : expired) {
+    if (done != nullptr) {
+      done(status);
+    }
+  }
+}
+
 void RaftNode::Impl::FailPendingReads(const Status& status) {
   std::map<uint64_t, PendingRead> pending =
       std::move(pending_reads_);
   pending_reads_.clear();
   for (auto& entry : pending) {
+    if (entry.second.done != nullptr) {
+      entry.second.done(status);
+    }
+  }
+
+  std::map<uint64_t, PendingLogRead> log_reads =
+      std::move(pending_log_reads_);
+  pending_log_reads_.clear();
+  for (auto& entry : log_reads) {
     if (entry.second.done != nullptr) {
       entry.second.done(status);
     }
@@ -1897,6 +2120,16 @@ Status RaftNode::Impl::ApplyCommitted() {
     status_last_applied.store(
         last_applied, std::memory_order_relaxed);
     TryCompletePendingReads();
+
+    const auto log_read = pending_log_reads_.find(index);
+    if (log_read != pending_log_reads_.end()) {
+      ReadIndexCallback done =
+          std::move(log_read->second.done);
+      pending_log_reads_.erase(log_read);
+      if (done != nullptr) {
+        done(Status::OK());
+      }
+    }
 
     const auto pending = pending_proposals_.find(index);
     if (pending != pending_proposals_.end()) {
@@ -2215,6 +2448,7 @@ void RaftNode::Impl::ClearElectionVotes() {
 
 Status RaftNode::Impl::OnTick(Clock::time_point now) {
   ExpirePendingReads(now);
+  ExpirePendingLogReads(now);
   if (role == Role::kLeader) {
     if (!HeartbeatDeadlineReached(now)) {
       return Status::OK();
@@ -3401,6 +3635,14 @@ bool RaftNode::Impl::IsActorThread() const {
 }
 
 Status RaftNode::Impl::Step(const RaftEvent& event) {
+  if ((std::holds_alternative<ProposeConfChangeEvent>(event) ||
+       std::holds_alternative<RaftLogReadEvent>(event)) &&
+      !pending_group_commit_.empty()) {
+    const Status status = FlushGroupCommit();
+    if (!status.ok()) {
+      return status;
+    }
+  }
   if (std::holds_alternative<TickEvent>(event)) {
     return OnTick(Clock::now());
   }
@@ -3438,6 +3680,9 @@ Status RaftNode::Impl::Step(const RaftEvent& event) {
   if (const auto* read = std::get_if<ReadIndexEvent>(&event)) {
     return HandleReadIndex(*read);
   }
+  if (const auto* read = std::get_if<RaftLogReadEvent>(&event)) {
+    return HandleRaftLogRead(*read);
+  }
   if (std::holds_alternative<StopEvent>(event)) {
     return Status::OK();
   }
@@ -3455,6 +3700,12 @@ void RaftNode::Impl::Run() {
   while (true) {
     std::vector<RaftEvent> batch;
     const auto now = std::chrono::steady_clock::now();
+    if (GroupCommitDeadlineReached(now)) {
+      const Status flush_status = FlushGroupCommit();
+      if (!flush_status.ok()) {
+        break;
+      }
+    }
     const auto remaining =
         next_tick > now
             ? std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -3465,8 +3716,26 @@ void RaftNode::Impl::Run() {
     if (remaining < next_tick - now) {
       ++wait_ms;
     }
+    if (!pending_group_commit_.empty()) {
+      const auto group_remaining =
+          group_commit_deadline_ > now
+              ? group_commit_deadline_ - now
+              : Clock::duration::zero();
+      const uint64_t remaining_us =
+          static_cast<uint64_t>(
+              std::chrono::duration_cast<std::chrono::microseconds>(
+                  group_remaining).count());
+      wait_ms = std::min(wait_ms, (remaining_us + 999U) / 1000U);
+    }
 
     const bool received = event_sink->PopBatch(batch, wait_ms);
+    if (!received &&
+        GroupCommitDeadlineReached(Clock::now())) {
+      const Status flush_status = FlushGroupCommit();
+      if (!flush_status.ok()) {
+        break;
+      }
+    }
     if (received) {
       bool should_stop = false;
       for (const RaftEvent& event : batch) {
@@ -3586,6 +3855,23 @@ Status RaftNode::Create(
       options.read_index_timeout_ms > kMaxTimerIntervalMs) {
     return Status::InvalidArgument(
         "raft read index timeout is invalid");
+  }
+  if (options.raft_log_read_timeout_ms == 0 ||
+      options.raft_log_read_timeout_ms > kMaxTimerIntervalMs) {
+    return Status::InvalidArgument(
+        "raft log read timeout is invalid");
+  }
+  if (options.group_commit_max_entries == 0 ||
+      options.group_commit_max_entries >
+          kMaxEntriesPerAppend) {
+    return Status::InvalidArgument(
+        "raft group commit max entries is invalid");
+  }
+  if (options.group_commit_max_delay_us == 0 ||
+      options.group_commit_max_delay_us >
+          60ULL * 1000ULL * 1000ULL) {
+    return Status::InvalidArgument(
+        "raft group commit delay is invalid");
   }
   if (options.snapshot_threshold_entries == 0) {
     return Status::InvalidArgument(

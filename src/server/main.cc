@@ -13,6 +13,7 @@
 
 #include "raftkv/net/event_loop.h"
 #include "raftkv/server/kv_server.h"
+#include "raftkv/server/server_config.h"
 
 namespace raftkv {
 namespace {
@@ -24,6 +25,7 @@ struct CommandLineOptions {
   std::string listen_ip = "0.0.0.0";
   std::string data_directory;
   int rpc_io_threads = 0;
+  std::string server_config;
 };
 
 void PrintUsage(const char* program) {
@@ -31,7 +33,8 @@ void PrintUsage(const char* program) {
       << "usage: " << program
       << " --id=<id> --addr=<host:port>"
       << " --peers=<id@host:port,...> --data-dir=<path>"
-      << " [--listen-ip=<ip>] [--rpc-io-threads=<n>]\n";
+      << " [--listen-ip=<ip>] [--rpc-io-threads=<n>]"
+      << " [--config=<path>]\n";
 }
 
 bool StartsWith(const std::string& value, const char* prefix) {
@@ -177,6 +180,11 @@ Status ParseCommandLine(
       if (!status.ok() || options->rpc_io_threads < 0) {
         return Status::InvalidArgument("invalid --rpc-io-threads");
       }
+    } else if (StartsWith(argument, "--config=")) {
+      options->server_config = argument.substr(9);
+      if (options->server_config.empty()) {
+        return Status::InvalidArgument("--config path is empty");
+      }
     } else {
       return Status::InvalidArgument(
           "unknown command line option: " + argument);
@@ -252,6 +260,15 @@ int main(int argc, char** argv) {
   options.listen_ip = command_line.listen_ip;
   options.data_directory = command_line.data_directory;
   options.rpc_io_threads = command_line.rpc_io_threads;
+  if (!command_line.server_config.empty()) {
+    status = LoadServerRuntimeConfig(
+        command_line.server_config, &options);
+    if (!status.ok()) {
+      std::cerr << status.ToString() << '\n';
+      pthread_sigmask(SIG_UNBLOCK, &signals, nullptr);
+      return 1;
+    }
+  }
 
   std::unique_ptr<KVServer> server;
   status = KVServer::Create(&loop, std::move(options), &server);

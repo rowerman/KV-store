@@ -97,6 +97,7 @@ struct ClusterOptions {
   uint64_t election_timeout_min_ms = 40;
   uint64_t election_timeout_max_ms = 80;
   uint64_t read_index_timeout_ms = 500;
+  uint64_t raft_log_read_timeout_ms = 500;
   uint64_t random_seed = 20261128;
 };
 
@@ -132,6 +133,8 @@ class Cluster {
           options_.election_timeout_max_ms;
       node_options.read_index_timeout_ms =
           options_.read_index_timeout_ms;
+      node_options.raft_log_read_timeout_ms =
+          options_.raft_log_read_timeout_ms;
       node_options.random_seed = options_.random_seed + node_id;
 
       std::unique_ptr<RaftLog> log;
@@ -521,6 +524,70 @@ TEST(RaftReadIndexTest, WrongContextCannotFormMajority) {
   ASSERT_TRUE(cluster.DriveUntil(
       [&]() { return result->Calls() == 1; }, 2s));
   EXPECT_EQ(result->ResultStatus().code(), Code::kTimeout);
+}
+
+TEST(RaftLogReadTest, LeaderWaitsForNoopApply) {
+  Cluster cluster(3, ClusterOptions{});
+  cluster.Start();
+  ASSERT_TRUE(cluster.WaitForStableLeader());
+
+  const uint32_t leader_id = cluster.LeaderId().value();
+  RaftNode* leader = cluster.Node(leader_id);
+  const RaftNodeStatus before = leader->GetStatus();
+  auto result = std::make_shared<ReadResult>();
+  ASSERT_TRUE(leader->PostEvent(RaftLogReadEvent{
+      100,
+      [leader, before, result](Status status) {
+        result->Record(
+            status, leader->IsActorThread(),
+            leader->GetStatus().last_applied >
+                before.last_log_index);
+      }}).ok());
+
+  ASSERT_TRUE(cluster.DriveUntil(
+      [&]() { return result->Calls() == 1; }));
+  EXPECT_TRUE(result->ResultStatus().ok())
+      << result->ResultStatus().ToString();
+  EXPECT_TRUE(result->RanOnActor());
+  EXPECT_TRUE(result->AppliedReached());
+}
+
+TEST(RaftLogReadTest, FollowerRejectsAndIsolatedLeaderTimesOut) {
+  ClusterOptions options;
+  options.raft_log_read_timeout_ms = 150;
+  Cluster cluster(3, options);
+  cluster.Start();
+  ASSERT_TRUE(cluster.WaitForStableLeader());
+
+  const uint32_t leader_id = cluster.LeaderId().value();
+  const uint32_t follower_id = Followers(leader_id, 3).front();
+  RaftNode* follower = cluster.Node(follower_id);
+  auto follower_result = std::make_shared<ReadResult>();
+  ASSERT_TRUE(follower->PostEvent(RaftLogReadEvent{
+      101,
+      [follower, follower_result](Status status) {
+        follower_result->Record(
+            status, follower->IsActorThread(), true);
+      }}).ok());
+  ASSERT_TRUE(cluster.DriveUntil(
+      [&]() { return follower_result->Calls() == 1; }));
+  EXPECT_EQ(
+      follower_result->ResultStatus().code(), Code::kNotLeader);
+
+  cluster.network()->Partition(
+      {leader_id}, Followers(leader_id, 3));
+  RaftNode* leader = cluster.Node(leader_id);
+  auto leader_result = std::make_shared<ReadResult>();
+  ASSERT_TRUE(leader->PostEvent(RaftLogReadEvent{
+      102,
+      [leader, leader_result](Status status) {
+        leader_result->Record(
+            status, leader->IsActorThread(), true);
+      }}).ok());
+  ASSERT_TRUE(cluster.DriveUntil(
+      [&]() { return leader_result->Calls() == 1; }, 2s));
+  EXPECT_EQ(
+      leader_result->ResultStatus().code(), Code::kTimeout);
 }
 
 TEST(RaftReadIndexOptionsTest, RejectsInvalidTimeout) {

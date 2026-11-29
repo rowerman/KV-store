@@ -23,7 +23,8 @@ TSAN_OPTIONS=halt_on_error=1:second_deadlock_stack=1 \
 ctest --preset tsan --output-on-failure
 ```
 
-- 当前完整测试集为 236 项，包含 233 个 GTest 用例和 3 个 CLI CTest 用例。
+- 当前完整测试集为 259 项，新增运行配置、读模式、Bloom、Group Commit 和压测运行器
+  覆盖。
 - TSan 继续使用 `setarch x86_64 -R` 启动器处理当前内核的地址映射兼容问题。
 - 不允许通过跳过测试、关闭 Sanitizer 或无关抑制项隐藏报告。
 - 并发套件应重复运行；超时或短命 Leader 失败应先检查测试配置是否覆盖了

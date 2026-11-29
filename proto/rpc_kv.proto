@@ -40,6 +40,14 @@ enum KvCommandType {
   KV_COMMAND_TYPE_DELETE = 2;
 }
 
+// Get 的读路径；未设置时兼容旧的 linearizable 字段。
+enum KvReadMode {
+  KV_READ_MODE_UNSPECIFIED = 0;
+  KV_READ_MODE_LOCAL = 1;
+  KV_READ_MODE_RAFT_LOG = 2;
+  KV_READ_MODE_READ_INDEX = 3;
+}
+
 // 内部幂等写命令；同一字段含义在 Raft 恢复后保持不变。
 message KvCommand {
   KvCommandType type = 1;
@@ -55,6 +63,8 @@ message KvGetRequest {
   bytes key = 1;
   // true 表示通过 ReadIndex 完成线性一致读。
   bool linearizable = 2;
+  // 新客户端显式选择读路径；未设置时按 linearizable 解释。
+  KvReadMode read_mode = 3;
 }
 
 // 有序范围扫描请求；end_key 为空表示扫描到末尾。

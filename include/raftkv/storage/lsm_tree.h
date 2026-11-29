@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "raftkv/common/status.h"
+#include "raftkv/storage/sstable.h"
 
 namespace raftkv {
 
@@ -36,6 +37,8 @@ struct LSMTOptions {
   size_t memtable_size_limit = 64U * 1024U;
   size_t block_cache_capacity = 8U * 1024U * 1024U;
   size_t max_immutable_memtables = 2;
+  bool enable_bloom_filter = true;
+  size_t sstable_block_size = kSSTableBlockSize;
 };
 
 class LSMTree final : public StorageEngine {

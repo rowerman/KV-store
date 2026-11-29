@@ -27,8 +27,8 @@
 - `CompactPrefix` 先原子提交新快照边界，再清理完全被覆盖的旧段；边界所在段可以
   保留旧记录，恢复时通过快照 Index 忽略。
 - `SaveHardState` 拒绝 term 回退和零 term 携带投票，成功返回前硬状态已经持久化。
-- 同一目录只允许一个 `RaftLog` 实例打开；当前 `Append` 每次独立 fsync，
-  group commit 留给后续 Actor 批量调度。
+- 同一目录只允许一个 `RaftLog` 实例打开；Raft Actor 可把连续普通提案合并成一次
+  `Append`，由 RaftLog 在返回前完成一次 fsync。
 
 ## RaftTransport 与 SimTransport
 
@@ -87,6 +87,10 @@
 - `StateMachine::Apply` 在 Actor 线程按 log index 递增执行；No-Op 跳过业务 Apply。
 - Leader 的 Propose 在日志提交并 Apply 后回调；失去 Leader 身份时 pending 回调
   返回 NotLeader。
+- Group Commit 按最大条目数或最大等待时间 Flush；成员变更和 Raft 日志读前先 Flush
+  已收集的普通提案，保持日志顺序。停止和降级会失败整批未落盘回调。
+- Raft 日志读追加当前 term 的 No-Op，使用 `raft_log_read_timeout_ms`；条目 Apply 后
+  回调，不复用 ReadIndex 的确认和超时状态。
 - 任何更高 term 的请求或响应都会使 PreCandidate、Candidate 或 Leader 降级为
   Follower。
 - Leader 处理 ReadIndex 前必须先提交当前 term 的日志；未满足时请求进入 pending，

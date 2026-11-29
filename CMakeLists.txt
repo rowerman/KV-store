@@ -140,6 +140,7 @@ add_library(raftkv_server_lib STATIC
   src/server/kv_server.cc
   src/server/kv_state_machine.cc
   src/server/real_raft_transport.cc
+  src/server/server_config.cc
   src/server/session_table.cc
 )
 target_link_libraries(raftkv_server_lib PUBLIC
@@ -180,7 +181,41 @@ target_link_libraries(raftkv_cli PRIVATE
   raftkv_client
 )
 
+add_library(raftkv_benchmark_support STATIC
+  tests/bench/benchmark_runner.cc
+  tests/bench/benchmark_support.cc
+)
+target_include_directories(raftkv_benchmark_support PUBLIC
+  ${CMAKE_CURRENT_SOURCE_DIR}/tests
+)
+target_link_libraries(raftkv_benchmark_support PUBLIC
+  raftkv_client
+  raftkv_server_lib
+)
+execute_process(
+  COMMAND git rev-parse HEAD
+  WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+  OUTPUT_VARIABLE RAFTKV_GIT_COMMIT
+  OUTPUT_STRIP_TRAILING_WHITESPACE
+  ERROR_QUIET
+)
+if(NOT RAFTKV_GIT_COMMIT)
+  set(RAFTKV_GIT_COMMIT "unknown")
+endif()
+target_compile_definitions(raftkv_benchmark_support PRIVATE
+  RAFTKV_GIT_COMMIT="${RAFTKV_GIT_COMMIT}"
+  RAFTKV_BUILD_TYPE="${CMAKE_BUILD_TYPE}"
+)
+
+add_executable(kv_bench
+  tests/bench/kv_bench.cc
+)
+target_link_libraries(kv_bench PRIVATE
+  raftkv_benchmark_support
+)
+
 add_test(NAME raftkv_cli_help COMMAND raftkv_cli --help)
+add_test(NAME kv_bench_help COMMAND kv_bench --help)
 add_test(NAME raftkv_cli_requires_endpoints COMMAND raftkv_cli)
 set_tests_properties(raftkv_cli_requires_endpoints PROPERTIES
   WILL_FAIL TRUE
@@ -206,6 +241,18 @@ target_link_libraries(smoke_test PRIVATE
 add_executable(common_test tests/common_test.cc)
 target_link_libraries(common_test PRIVATE
   raftkv_common
+  GTest::gtest_main
+)
+
+add_executable(benchmark_support_test tests/benchmark_support_test.cc)
+target_link_libraries(benchmark_support_test PRIVATE
+  raftkv_benchmark_support
+  GTest::gtest_main
+)
+
+add_executable(benchmark_runner_test tests/benchmark_runner_test.cc)
+target_link_libraries(benchmark_runner_test PRIVATE
+  raftkv_benchmark_support
   GTest::gtest_main
 )
 
@@ -295,6 +342,12 @@ target_link_libraries(real_raft_transport_test PRIVATE
 
 add_executable(kv_server_test tests/kv_server_test.cc)
 target_link_libraries(kv_server_test PRIVATE
+  raftkv_server_lib
+  GTest::gtest_main
+)
+
+add_executable(server_config_test tests/server_config_test.cc)
+target_link_libraries(server_config_test PRIVATE
   raftkv_server_lib
   GTest::gtest_main
 )
@@ -399,6 +452,15 @@ target_link_libraries(raft_read_index_test PRIVATE
   GTest::gtest_main
 )
 
+add_executable(raft_group_commit_test tests/raft_group_commit_test.cc)
+target_include_directories(raft_group_commit_test PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/tests
+)
+target_link_libraries(raft_group_commit_test PRIVATE
+  raftkv_raft
+  GTest::gtest_main
+)
+
 add_executable(snapshot_bundle_test tests/snapshot_bundle_test.cc)
 target_link_libraries(snapshot_bundle_test PRIVATE
   raftkv_raft
@@ -425,6 +487,15 @@ target_link_libraries(raft_conf_change_test PRIVATE
 
 if(RAFTKV_TSAN_TEST_LAUNCHER)
   set_property(TARGET raftkv_cli PROPERTY CROSSCOMPILING_EMULATOR
+    "${RAFTKV_TSAN_TEST_LAUNCHER}"
+  )
+  set_property(TARGET kv_bench PROPERTY CROSSCOMPILING_EMULATOR
+    "${RAFTKV_TSAN_TEST_LAUNCHER}"
+  )
+  set_property(TARGET benchmark_support_test PROPERTY CROSSCOMPILING_EMULATOR
+    "${RAFTKV_TSAN_TEST_LAUNCHER}"
+  )
+  set_property(TARGET benchmark_runner_test PROPERTY CROSSCOMPILING_EMULATOR
     "${RAFTKV_TSAN_TEST_LAUNCHER}"
   )
   set_property(TARGET smoke_test PROPERTY CROSSCOMPILING_EMULATOR
@@ -478,6 +549,9 @@ if(RAFTKV_TSAN_TEST_LAUNCHER)
   set_property(TARGET kv_server_test PROPERTY CROSSCOMPILING_EMULATOR
     "${RAFTKV_TSAN_TEST_LAUNCHER}"
   )
+  set_property(TARGET server_config_test PROPERTY CROSSCOMPILING_EMULATOR
+    "${RAFTKV_TSAN_TEST_LAUNCHER}"
+  )
   set_property(TARGET kv_client_test PROPERTY CROSSCOMPILING_EMULATOR
     "${RAFTKV_TSAN_TEST_LAUNCHER}"
   )
@@ -520,6 +594,9 @@ if(RAFTKV_TSAN_TEST_LAUNCHER)
   set_property(TARGET raft_read_index_test PROPERTY CROSSCOMPILING_EMULATOR
     "${RAFTKV_TSAN_TEST_LAUNCHER}"
   )
+  set_property(TARGET raft_group_commit_test PROPERTY CROSSCOMPILING_EMULATOR
+    "${RAFTKV_TSAN_TEST_LAUNCHER}"
+  )
   set_property(TARGET snapshot_bundle_test PROPERTY CROSSCOMPILING_EMULATOR
     "${RAFTKV_TSAN_TEST_LAUNCHER}"
   )
@@ -533,6 +610,9 @@ endif()
 
 include(GoogleTest)
 gtest_discover_tests(smoke_test)
+gtest_discover_tests(benchmark_support_test)
+gtest_discover_tests(benchmark_runner_test)
+gtest_discover_tests(server_config_test)
 gtest_discover_tests(common_test)
 gtest_discover_tests(common_coding_test)
 gtest_discover_tests(common_logger_test)
@@ -563,6 +643,7 @@ gtest_discover_tests(raft_node_test)
 gtest_discover_tests(raft_election_test)
 gtest_discover_tests(raft_replication_test)
 gtest_discover_tests(raft_read_index_test)
+gtest_discover_tests(raft_group_commit_test)
 gtest_discover_tests(snapshot_bundle_test)
 gtest_discover_tests(raft_snapshot_test)
 gtest_discover_tests(raft_conf_change_test)

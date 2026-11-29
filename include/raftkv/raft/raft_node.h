@@ -34,12 +34,18 @@ struct RaftNodeOptions {
   uint64_t election_timeout_max_ms = 300;
   // ReadIndex 从入队到完成的最长等待时间。
   uint64_t read_index_timeout_ms = 1000;
+  // Raft 日志读从入队到屏障日志应用完成的最长等待时间。
+  uint64_t raft_log_read_timeout_ms = 1000;
   // 距离上次快照新增的已应用日志数量达到该值时触发快照。
   uint64_t snapshot_threshold_entries = 10000;
   // InstallSnapshot 单块最大字节数。
   uint64_t snapshot_chunk_size_bytes = 1024ULL * 1024ULL;
   // 0 表示使用运行时随机源；测试使用非 0 值获得可重复结果。
   uint64_t random_seed = 0;
+  // 默认关闭，保持每个 Propose 独立 Append 和 fsync。
+  bool group_commit_enabled = false;
+  uint32_t group_commit_max_entries = 64;
+  uint64_t group_commit_max_delay_us = 200;
 };
 
 // 线程安全的状态镜像，供 Server 和测试观察。
@@ -124,6 +130,12 @@ struct ProposeConfChangeEvent {
 
 using ReadIndexCallback = std::function<void(Status)>;
 
+// 写入当前 term 的 No-Op 屏障，提交并 Apply 后完成读取。
+struct RaftLogReadEvent {
+  uint64_t read_id = 0;
+  ReadIndexCallback done;
+};
+
 struct ReadIndexEvent {
   // 上层请求标识，不参与 Raft 协议判断。
   uint64_t read_id = 0;
@@ -143,6 +155,7 @@ using RaftEvent = std::variant<
     ProposeEvent,
     ProposeConfChangeEvent,
     ReadIndexEvent,
+    RaftLogReadEvent,
     StopEvent>;
 
 // 单线程 Raft 状态机；所有核心状态只由 Actor 线程修改。

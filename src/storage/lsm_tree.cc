@@ -756,7 +756,13 @@ void LSMTree::Impl::CloseStateLocked() {
 }
 
 Status LSMTree::Impl::OpenStateLocked() {
-  Status status = VersionSet::Open(directory, &versions);
+  VersionSetOptions version_options;
+  version_options.sstable_options.enable_bloom_filter =
+      options.enable_bloom_filter;
+  version_options.sstable_options.block_size =
+      options.sstable_block_size;
+  Status status =
+      VersionSet::Open(directory, version_options, &versions);
   if (!status.ok()) {
     CloseStateLocked();
     return status;
@@ -880,7 +886,9 @@ Status LSMTree::Open(
   if (tree == nullptr || directory.empty() ||
       options.memtable_size_limit == 0 ||
       options.block_cache_capacity == 0 ||
-      options.max_immutable_memtables == 0) {
+      options.max_immutable_memtables == 0 ||
+      options.sstable_block_size == 0 ||
+      options.sstable_block_size > kSSTableMaxBlockSize) {
     return Status::InvalidArgument(
         "invalid LSMTree open arguments");
   }

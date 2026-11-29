@@ -59,6 +59,8 @@
 ## BloomFilter
 
 - SSTable Filter Block 使用每 Key 10 bit、7 个哈希位置的 Bloom Filter。
+- `LSMTOptions.enable_bloom_filter` 只控制新建 SSTable；关闭时不写 Filter Block，
+  Reader 兼容有/无 Filter 两种文件。Flush 与 Compaction 使用同一构建配置。
 - 持久化格式为 `magic + bit_count + bitmap`，整数使用小端编码。
 - 哈希使用自实现 FNV-1a 双哈希，避免依赖 `std::hash` 的平台差异。
 - `Build` 在临时字符串中完成构建，失败不修改输出。

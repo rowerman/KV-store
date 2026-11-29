@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <netinet/in.h>
 #include <stdexcept>
@@ -1002,6 +1003,81 @@ TEST(KVClientTest, StopCompletesPendingRequestOnce) {
 
   EXPECT_TRUE(failure.empty()) << failure;
   EXPECT_TRUE(callback_called);
+}
+
+TEST(KVClientTest, SendsExplicitGetReadModesAndLegacyFlag) {
+  EventLoop loop;
+  RpcServer server(&loop, "read-mode-server", 0);
+  std::vector<std::pair<proto::KvReadMode, bool>> requests;
+  ASSERT_TRUE(server.RegisterMethod(
+      kKvGetRpcMethod,
+      [&](const RpcFrame& frame, RpcReplyCallback done) {
+        proto::KvGetRequest request;
+        ASSERT_TRUE(request.ParseFromString(frame.payload));
+        requests.emplace_back(
+            request.read_mode(), request.linearizable());
+        proto::KvGetResponse response;
+        response.set_status(proto::STATUS_CODE_OK);
+        response.set_value("value");
+        done(Status::OK(), &response);
+      }).ok());
+  ASSERT_TRUE(server.Start().ok());
+
+  std::unique_ptr<KVClient> client;
+  ASSERT_TRUE(
+      KVClient::Create(
+          &loop, ClientOptions(server.Port()), &client).ok());
+  ASSERT_TRUE(client->Start().ok());
+  const std::vector<KVReadMode> modes = {
+      KVReadMode::kLocal,
+      KVReadMode::kRaftLog,
+      KVReadMode::kReadIndex,
+  };
+  std::string failure;
+  bool finished = false;
+  const auto finish = [&] {
+    if (finished) {
+      return;
+    }
+    finished = true;
+    client->Stop();
+    server.Stop();
+    loop.Quit();
+  };
+  std::function<void(size_t)> issue;
+  issue = [&](size_t index) {
+    if (index == modes.size()) {
+      finish();
+      return;
+    }
+    const Status status = client->Get(
+        "key", modes[index],
+        [&, index](Status result, std::string value) {
+          if (!result.ok() || value != "value") {
+            failure = result.ToString();
+          }
+          issue(index + 1);
+        });
+    if (!status.ok()) {
+      failure = status.ToString();
+      finish();
+    }
+  };
+  loop.RunAfter(60, [&] { issue(0); });
+  loop.RunAfter(3000, [&] {
+    failure = "read mode request timed out";
+    finish();
+  });
+  loop.Loop();
+
+  EXPECT_TRUE(failure.empty()) << failure;
+  ASSERT_EQ(requests.size(), 3U);
+  EXPECT_EQ(requests[0].first, proto::KV_READ_MODE_LOCAL);
+  EXPECT_FALSE(requests[0].second);
+  EXPECT_EQ(requests[1].first, proto::KV_READ_MODE_RAFT_LOG);
+  EXPECT_TRUE(requests[1].second);
+  EXPECT_EQ(requests[2].first, proto::KV_READ_MODE_READ_INDEX);
+  EXPECT_TRUE(requests[2].second);
 }
 
 }  // namespace

@@ -289,5 +289,36 @@ TEST(LSMTreeTest, SupportsConcurrentReadersAndWriters) {
   EXPECT_EQ(failures.load(), 0);
 }
 
+TEST(LSMTreeTest, RuntimeBloomSwitchDoesNotChangeLookupSemantics) {
+  TempDir directory;
+  LSMTOptions options;
+  options.memtable_size_limit = 512;
+  options.enable_bloom_filter = false;
+  options.sstable_block_size = 128;
+
+  std::unique_ptr<LSMTree> tree;
+  ASSERT_TRUE(
+      LSMTree::Open(directory.Path("db"), options, &tree).ok());
+  for (int i = 0; i < 100; ++i) {
+    ASSERT_TRUE(
+        tree->Put(KeyFor(i), "value-" + std::to_string(i)).ok());
+  }
+  ASSERT_TRUE(
+      tree->CreateCheckpoint(directory.Path("checkpoint")).ok());
+
+  std::string value;
+  ASSERT_TRUE(tree->Get(KeyFor(42), &value).ok());
+  EXPECT_EQ(value, "value-42");
+  EXPECT_EQ(
+      tree->Get("missing", &value).code(), Code::kNotFound);
+  tree.reset();
+
+  std::unique_ptr<LSMTree> reopened;
+  ASSERT_TRUE(
+      LSMTree::Open(directory.Path("db"), options, &reopened).ok());
+  ASSERT_TRUE(reopened->Get(KeyFor(42), &value).ok());
+  EXPECT_EQ(value, "value-42");
+}
+
 }  // namespace
 }  // namespace raftkv

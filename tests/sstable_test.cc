@@ -439,5 +439,32 @@ TEST(SSTableTest, SupportsConcurrentReadsWithSharedCache) {
   EXPECT_EQ(failures.load(), 0);
 }
 
+TEST(SSTableTest, CanBuildWithoutBloomFilterAndStillFindKeys) {
+  TempDir directory;
+  const std::string path = directory.Path("no-bloom.sst");
+  SSTableBuilderOptions options;
+  options.enable_bloom_filter = false;
+  options.block_size = 128;
+  SSTableBuilder builder(path, options);
+  for (int i = 0; i < 100; ++i) {
+    ASSERT_TRUE(builder.Add(
+        InternalKey{KeyFor(i), static_cast<uint64_t>(i + 1),
+                    ValueType::kValue},
+        Slice(ValueFor(i))).ok());
+  }
+  ASSERT_TRUE(builder.Finish().ok());
+
+  std::unique_ptr<SSTableReader> reader;
+  ASSERT_TRUE(SSTableReader::Open(path, nullptr, &reader).ok());
+  EXPECT_FALSE(reader->HasBloomFilter());
+
+  SSTableLookupResult result;
+  ASSERT_TRUE(reader->Get(Slice(KeyFor(42)), &result).ok());
+  EXPECT_EQ(result.value, ValueFor(42));
+  EXPECT_EQ(
+      reader->Get(Slice("missing"), &result).code(),
+      Code::kNotFound);
+}
+
 }  // namespace
 }  // namespace raftkv

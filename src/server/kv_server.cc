@@ -409,14 +409,37 @@ struct KVServer::Impl
       done(Status::InvalidArgument("invalid get request"), nullptr);
       return;
     }
-    if (!request.linearizable()) {
-      ReadGet(request.key(), std::move(done));
-      return;
+
+    proto::KvReadMode proto_mode = request.read_mode();
+    if (proto_mode == proto::KV_READ_MODE_UNSPECIFIED) {
+      proto_mode = request.linearizable()
+                       ? proto::KV_READ_MODE_READ_INDEX
+                       : proto::KV_READ_MODE_LOCAL;
     }
+    switch (proto_mode) {
+      case proto::KV_READ_MODE_LOCAL:
+        ReadGet(request.key(), std::move(done));
+        return;
+      case proto::KV_READ_MODE_RAFT_LOG:
+        ReadGetAfterRaftLog(request.key(), std::move(done));
+        return;
+      case proto::KV_READ_MODE_READ_INDEX:
+        ReadGetAfterReadIndex(request.key(), std::move(done));
+        return;
+      default:
+        ReplyFailure<proto::KvGetResponse>(
+            std::move(done),
+            Status::InvalidArgument("get read mode is invalid"));
+        return;
+    }
+  }
+
+  void ReadGetAfterReadIndex(
+      std::string key, RpcReplyCallback done) {
 
     const std::weak_ptr<Impl> weak = weak_from_this();
     ReadIndexCallback completion =
-        [weak, key = request.key(),
+        [weak, key = std::move(key),
          done = std::move(done)](Status status) mutable {
           auto impl = weak.lock();
           if (impl == nullptr) {
@@ -444,10 +467,51 @@ struct KVServer::Impl
               });
         };
 
+    ReadIndexCallback on_post_failure = completion;
     const Status post_status = raft_node->PostEvent(
         ReadIndexEvent{0, completion});
     if (!post_status.ok()) {
-      completion(post_status);
+      on_post_failure(post_status);
+    }
+  }
+
+  void ReadGetAfterRaftLog(
+      std::string key, RpcReplyCallback done) {
+    const std::weak_ptr<Impl> weak = weak_from_this();
+    ReadIndexCallback completion =
+        [weak, key = std::move(key),
+         done = std::move(done)](Status status) mutable {
+          auto impl = weak.lock();
+          if (impl == nullptr) {
+            if (done != nullptr) {
+              done(Status::Timeout("kv server is stopped"), nullptr);
+            }
+            return;
+          }
+          if (!status.ok()) {
+            impl->ReplyFailure<proto::KvGetResponse>(
+                std::move(done), status);
+            return;
+          }
+          impl->loop->RunInLoop(
+              [weak, key = std::move(key),
+               done = std::move(done)]() mutable {
+                auto current = weak.lock();
+                if (current == nullptr) {
+                  if (done != nullptr) {
+                    done(Status::Timeout("kv server is stopped"), nullptr);
+                  }
+                  return;
+                }
+                current->ReadGet(std::move(key), std::move(done));
+              });
+        };
+
+    ReadIndexCallback on_post_failure = completion;
+    const Status post_status = raft_node->PostEvent(
+        RaftLogReadEvent{0, std::move(completion)});
+    if (!post_status.ok()) {
+      on_post_failure(post_status);
     }
   }
 
@@ -637,7 +701,8 @@ Status KVServer::Create(
 
   std::unique_ptr<RaftLog> raft_log;
   status = RaftLog::Open(
-      JoinPath(options.data_directory, "raft"), &raft_log);
+      JoinPath(options.data_directory, "raft"),
+      options.raft_log_options, &raft_log);
   if (!status.ok()) {
     return status;
   }

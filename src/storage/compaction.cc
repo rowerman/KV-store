@@ -169,7 +169,8 @@ Status RunCompaction(const std::string& directory,
         }
         current_path =
             version_set->TableFileName(current_file_number);
-        builder = std::make_unique<SSTableBuilder>(current_path);
+        builder = std::make_unique<SSTableBuilder>(
+            current_path, version_set->options().sstable_options);
         output_paths.push_back(current_path);
       }
 

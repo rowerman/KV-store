@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "raftkv/common/status.h"
+#include "raftkv/storage/sstable.h"
 
 namespace raftkv {
 
@@ -74,11 +75,18 @@ struct FlushRequest {
   std::string wal_path;
 };
 
+struct VersionSetOptions {
+  SSTableBuilderOptions sstable_options;
+};
+
 // 管理不可变 Version、MANIFEST、CURRENT 和文件编号。
 class VersionSet {
  public:
   // 目录为空时创建，已有 CURRENT 时恢复。
   static Status Open(std::string directory,
+                     std::unique_ptr<VersionSet>* version_set);
+  static Status Open(std::string directory,
+                     VersionSetOptions options,
                      std::unique_ptr<VersionSet>* version_set);
   ~VersionSet();
 
@@ -103,6 +111,7 @@ class VersionSet {
   Status GetLiveFiles(std::vector<std::string>* file_names) const;
 
   const std::string& directory() const;
+  const VersionSetOptions& options() const;
 
  private:
   struct Impl;

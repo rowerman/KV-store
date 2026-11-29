@@ -34,6 +34,13 @@ struct KVClientOptions {
   TcpClientOptions tcp_client_options;
 };
 
+// Get 的三种读路径。
+enum class KVReadMode {
+  kLocal,
+  kRaftLog,
+  kReadIndex,
+};
+
 // 写请求最终完成回调；成功时 status 为 OK。
 using KVClientWriteCallback = std::function<void(Status status)>;
 
@@ -76,6 +83,8 @@ class KVClient final {
   Status Delete(std::string key,
                 KVClientWriteCallback callback);
   Status Get(std::string key, bool linearizable,
+             KVClientGetCallback callback);
+  Status Get(std::string key, KVReadMode read_mode,
              KVClientGetCallback callback);
   Status Scan(std::string start_key, std::string end_key,
               uint32_t limit, KVClientScanCallback callback);

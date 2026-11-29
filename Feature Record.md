@@ -440,15 +440,157 @@ ctest --test-dir build-tsan --output-on-failure
 
 ### [ ] F6.3 多线程压测工具与性能优化对比报告
 
-- **目标**：量化系统性能，产出可写进简历的真实基准数据。
-- **文件位置**：`tests/bench/kv_bench.cc`
-- **必测场景与指标**：
-  - 分别跑 **100% Put**、**100% ReadIndex Get**、**70% 读 / 30% 写混合**、**Scan** 四组压测，统计 **QPS、P50 / P99 / P999 延迟**。
-  - 对比开关变量并记录提升幅度：
-    1. 读路径：**走 Raft 日志读** vs **开启 ReadIndex** 的 QPS 与延迟对比。
-    2. 存储引擎：**关闭布隆过滤器** vs **开启布隆过滤器** 在随机查不存在 Key 时的延迟对比。
-    3. 磁盘刷盘：**逐条 fsync** vs **开启 Group Commit 批量刷盘** 的写入 QPS 对比。
-  - 使用 `perf record -F 99 -g -p <pid> -- sleep 30` 采集热点，确认无明显锁瓶颈或无效拷贝。
+- **目标**：先补齐压测所需的接口和运行时开关，再用真实三节点集群量化 QPS、P50 / P99 / P999 延迟和优化幅度。
+- **文件位置**：`tests/bench/kv_bench.cc`、`tests/bench/benchmark_support.*`、`tests/benchmark_support_test.cc`、`docs/bench/README.md`
+- **当前进度**：F6.3.1 至 F6.3.6 已完成；F6.3.7 未开始。当前不执行正式性能压测。
+- **总体验收**：
+  - 分别跑 **100% Put**、**100% ReadIndex Get**、**70% 读 / 30% 写混合**、**Scan** 四组基础负载，统计 **QPS、P50 / P99 / P999 延迟、失败数**。
+  - 对比 **本地读**、**Raft 日志读**、**ReadIndex** 三种读模式。
+  - 对比存储引擎 **关闭 Bloom Filter** 与 **开启 Bloom Filter** 时随机读取不存在 Key 的延迟。
+  - 对比磁盘刷盘 **逐条 fsync** 与 **Group Commit 批量 fsync** 的写入 QPS。
+  - 使用 `perf record -F 99 -g -p <pid> -- sleep 30` 采集热点，确认没有明显锁瓶颈或无效拷贝。
+
+#### [x] F6.3.1 压测参数与延迟统计核心
+
+- **目标**：固定压测参数口径、工作负载名称和百分位算法，供后续所有场景与 A/B 对比复用。
+- **文件位置**：`tests/bench/benchmark_support.h`、`tests/bench/benchmark_support.cc`、`tests/bench/kv_bench.cc`、`tests/benchmark_support_test.cc`
+- **接口补充**：
+  - `benchmark::Workload` 定义 `put`、`get-read-index`、`get-local`、`mixed`、`scan`、`get-missing` 六种模式。
+  - `benchmark::Options` 保存 Endpoint、线程数、预热/测量时间、请求超时、Key 空间、Scan limit、Value 大小和随机种子。
+  - `ParseOptions` 校验 IPv4 Endpoint、重复地址、线程数、时间窗口、Key 空间、Scan limit 和 Value 大小。
+  - `SummarizeLatencies` 使用 nearest-rank 计算 P50/P99/P999，并统计成功数、失败数、均值、最小/最大延迟和 QPS。
+- **验证动作**：
+  - 单元测试覆盖默认参数、六种负载、非法参数、帮助选项、空样本、重复值和 1000 样本百分位。
+  - CTest 注册 `kv_bench_help`。
+- **实现补充**：新增 `raftkv_benchmark_support` 静态库和 `kv_bench` 可执行文件；当前 `kv_bench` 只解析并输出有效配置，不启动服务端。Debug、ASan/UBSan、TSan 下新增测试均为 9/9 通过。F6.3.2 将把现有读路径工作负载归一化为 workload/read-mode 两个字段，并保留旧名称作为兼容别名。
+
+#### [x] F6.3.2 基准配置与运行时开关契约
+
+- **目标**：先固定每次试验的负载输入、目标模式、服务端/客户端运行参数和结果格式；任何会影响结果的参数都必须显式配置，或使用固定基准值并完整写入结果。
+- **文件位置**：`tests/bench/benchmark_support.*`、`tests/benchmark_support_test.cc`、`include/raftkv/server/kv_server.h`、`include/raftkv/raft/raft_log.h`、`include/raftkv/raft/raft_node.h`、`include/raftkv/storage/lsm_tree.h`、`include/raftkv/client/kv_client.h`、`src/server/main.cc`、`docs/bench/README.md`
+- **负载输入契约**：
+  - `Workload` 固定为 `put`、`get`、`mixed`、`scan`、`get-missing`；读路径由独立 `--read-mode=local|raft-log|read-index` 选择。旧 `get-local`、`get-read-index` 可作为兼容别名，但内部必须归一化为同一组字段。
+  - `--read-ratio=70` 只用于 `mixed`，表示 Get 占比 0..100，剩余请求为 Put。
+  - `--key-distribution=uniform|zipf|sequential` 决定 Key 选择。首版固定 `zipf_theta=1.0` 并写入结果，不能依赖库默认值。
+  - `--key-size=N` 与 `--value-size=N` 分别控制 Key/Value 字节数；Key 使用固定规则编码，避免编号位数变化影响比较结果。
+  - `--preload-count=N` 在预热前确定性写入恰好 N 个 Key，并等待三节点提交、应用完成；Get、Scan 和 `get-missing` 不得边压测边准备数据。
+  - `--repeat=N` 表示 N 次完整独立试验，`N >= 1`。正式报告至少 3 次，同时保留每次结果并计算指标中位数。
+  - `get-missing` 必须查询预置 Key 空间之外的 Key，NotFound 计入成功数和延迟样本；其他错误码才计入失败，并按错误码分类。
+- **目标与数据目录契约**：
+  - `--target=in-process|external` 必须明确。进程内模式由 `kv_bench` 启动三节点并自动分配隔离端口、数据目录，不允许同时提供 `--endpoints`。
+  - 外部模式要求 `--endpoints` 和 `--server-config=PATH`，`kv_bench` 不管理服务端进程；`raftkv_server` 必须加载同一份配置档，结果记录完整内容和摘要。
+  - `--fresh-data-dir=true|false` 控制进程内试验的数据目录。所有正式 A/B 必须为 true，Bloom Filter 和 Group Commit 尤其禁止复用数据；每次 `repeat` 都从独立空目录启动，禁止复用上一轮 SSTable、WAL、快照或日志。
+- **运行时参数契约**：
+  - 以下参数必须二选一：提供 CLI/配置档字段，或固定为基准值并写入有效配置。不得依赖未记录的代码默认值。
+  - A/B 变量和负载输入使用 CLI；其余服务端/客户端运行参数统一放入版本化 `BenchmarkProfile`。进程内模式省略 `--server-config` 时使用内置基准档，外部模式必须显式提供同一 schema 的配置档。
+  - KVServer：`rpc_io_threads`、`raft_rpc_timeout_ms`、服务端 `TcpClientOptions`。
+  - RaftNode：`tick_interval_ms`、`heartbeat_interval_ms`、选举最小/最大窗口、`read_index_timeout_ms`、`snapshot_threshold_entries`、`snapshot_chunk_size_bytes`、`random_seed`。
+  - RaftLog：`segment_size`、`max_entry_payload_size`；当前 `KVServerOptions` 尚未贯通 `RaftLogOptions`，本进度点补齐该配置边界。
+  - LSM：`memtable_size_limit`、`block_cache_capacity`、`max_immutable_memtables`、Bloom Filter 开关和 SSTable Block 大小。
+  - Group Commit：`group_commit_enabled`、`group_commit_max_entries`、`group_commit_max_delay_us`。
+  - KVClient：`request_timeout_ms`、`max_retries`、TCP 初始/最大重试退避和 `reconnect`。
+- **结果契约**：
+  - `--output=text|json` 选择输出格式，`--result-file=PATH` 原子保存原始结果；JSON 包含 schema 版本，文本和 JSON 必须来自同一个结果模型。
+  - 结果必须记录 Git 提交、构建类型、编译器、主机信息、目标模式、数据目录策略、完整有效运行参数、每次试验指标、重复试验中位数、失败分类和最终退出状态。
+  - 任一未记录的有效参数、失败解析、非预期错误或试验数量不足都必须使正式基准失败，不能生成看似完整的结果。
+- **验证动作**：
+  - 单元测试覆盖 workload/read-mode 归一化、比例和分布校验、Key/Value 大小、预置数量、重复次数、目标模式互斥参数和 fresh-data-dir。
+  - 验证相同种子得到相同 Key 序列；uniform、zipf、sequential 分别覆盖对应 Key 选择分支。
+  - 验证 `get-missing` 的 NotFound 与真实失败分开统计，JSON/text 配置字段无遗漏。
+  - 验证进程内每次重复使用独立空目录；外部模式缺少配置摘要时拒绝正式运行。
+  - 任何后续 F6.3 进度点只能使用本契约定义的参数和结果模型。
+- **实现补充**：新增完整 `BenchmarkProfile`、Key 生成、失败分类和 text/JSON 结果
+  模型；`raftkv_server --config` 使用同一 key=value 运行配置档。RaftLog 配置已从
+  `KVServerOptions` 贯通到实际打开路径，并通过配置、参数和结果格式测试。
+
+#### [x] F6.3.3 读路径接口与运行时开关
+
+- **目标**：让同一套压测程序可以选择本地读、Raft 日志读和 ReadIndex，完成真实读路径 A/B 对比。
+- **文件位置**：`proto/rpc_kv.proto`、`include/raftkv/client/kv_client.h`、`src/client/kv_client.cc`、`include/raftkv/raft/raft_node.h`、`src/raft/raft_node.cc`、`src/server/kv_server.cc`
+- **接口补充**：
+  - 新增公开枚举 `KVReadMode { kLocal, kRaftLog, kReadIndex }`。
+  - 保留 `KVClient::Get(key, linearizable, callback)` 兼容旧调用；新增 `KVClient::Get(key, KVReadMode, callback)`。
+  - `KvGetRequest` 新增 `KvReadMode read_mode` 字段。未设置该字段的旧客户端仍按现有 `linearizable` 字段解释。
+  - `RaftNode` 新增只读屏障事件：创建当前 term 的 No-Op 日志，待该日志提交并 Apply 后通知 KVServer 读取本地状态机。
+  - Raft 日志读必须经过多数派提交，不能退化为普通本地读；日志读取屏障不执行业务状态机命令。
+  - `RaftNodeOptions` 新增 `raft_log_read_timeout_ms`，只约束 Raft 日志读；ReadIndex 继续使用 `read_index_timeout_ms`，两者不得共用一个超时字段。
+- **验证动作**：
+  - Leader、Follower、网络分区、降级和超时下分别验证三种读模式。
+  - 验证 Raft 日志读返回的值不早于发起读取时的已提交状态。
+  - 验证旧 `linearizable=true/false` 的客户端兼容行为不变。
+  - 分别设置两个读超时并验证只有对应模式受控，不能用 Raft 日志读超时误伤 ReadIndex。
+- **实现补充**：新增 `KVReadMode` 和 protobuf `read_mode` 字段；Raft 日志读使用
+  `RaftLogReadEvent`、No-Op 屏障和独立 pending 表。旧 `linearizable` 请求继续兼容，
+  Leader、Follower、隔离超时和客户端协议字段均有测试。
+
+#### [x] F6.3.4 Bloom Filter 运行时开关
+
+- **目标**：允许新建 SSTable 时选择写入或不写入 Bloom Filter，为随机不存在 Key 的读取提供 A/B 条件。
+- **文件位置**：`include/raftkv/storage/sstable.h`、`include/raftkv/storage/lsm_tree.h`、`src/storage/sstable.cc`、`src/storage/lsm_tree.cc`、`src/storage/version_set.cc`
+- **接口补充**：
+  - 新增 `SSTableBuilderOptions { bool enable_bloom_filter = true; size_t block_size = kSSTableBlockSize; }`。
+  - `LSMTOptions` 新增 `bool enable_bloom_filter = true`，并传给 Flush 和 Compaction 创建的 SSTable。
+  - 关闭时不生成 Filter Block，读取器看到空 filter offset/size 后跳过 Bloom 查询并直接读取 Index/Data Block。
+  - 旧 SSTable 仍可读取；已有文件不会因运行时切换被重写。
+  - `kv_bench` 新增 `--bloom-filter=on|off`，每次 A/B 使用独立数据目录。
+- **验证动作**：
+  - 开启时保持无假阴性；关闭时即使查询不存在 Key 也必须返回 NotFound。
+  - 覆盖空表、二进制 Key、墓碑、重启恢复、Flush、Compaction 和旧文件兼容。
+  - 确认关闭开关只影响新建文件，不影响已有版本集合。
+- **实现补充**：SSTable 构建器支持无 Filter Block 文件，Reader 兼容新模式；
+  `LSMTOptions` 配置贯通 Flush 与 Compaction。关闭 Bloom 后的查找、缺失键和重启恢复
+  已覆盖。
+
+#### [x] F6.3.5 Group Commit 接口与运行时开关
+
+- **目标**：在不改变“成功回调前完成 fsync”持久性语义的前提下，合并连续写请求的 Raft 日志落盘。
+- **文件位置**：`include/raftkv/raft/raft_log.h`、`src/raft/raft_log.cc`、`include/raftkv/raft/raft_node.h`、`src/raft/raft_node.cc`、`include/raftkv/server/kv_server.h`、`src/server/main.cc`
+- **接口补充**：
+  - `RaftNodeOptions` 新增 `bool group_commit_enabled = false`、`uint32_t group_commit_max_entries = 64`、`uint64_t group_commit_max_delay_us = 200`。
+  - 关闭模式保持当前每个 Propose 独立 Append 和 fsync。
+  - 开启模式暂存连续普通提案，达到条目上限、等待上限或 Actor 批次结束时合并为一条连续日志，通过一次 `RaftLog::Append(entries)` 完成一次 fsync。
+  - 批量 Append 成功后统一发布 pending 回调并触发一次日志复制；任何条目落盘失败时整批返回错误，不发布部分提交状态。
+  - Leader 降级、Actor 停止和等待超时必须完成或失败全部批次回调，不能遗失 pending。
+  - `kv_bench` 新增 `--group-commit=on|off`；关闭模式作为逐条 fsync 基线。
+  - `--group-commit-max-entries` 和 `--group-commit-max-delay-us` 必须可配置并进入有效配置；A/B 的轮数、批次参数、数据目录策略和预置数据保持一致。
+- **验证动作**：
+  - 验证小批量、达到条数上限、达到等待上限和 Actor 批次结束四种 flush 条件。
+  - 验证成功回调返回后重启可以恢复整批日志。
+  - 验证 Append 失败、Leader 降级、停止和超时没有重复或遗漏回调。
+  - 对比两种模式的写 QPS 和延迟，并确认默认关闭模式行为不变。
+- **实现补充**：Raft Actor 支持连续普通提案按条数或等待上限批量 Append；ConfChange
+  和 Raft 日志读前先 Flush。默认关闭；停止、降级和回调恢复路径通过单节点确定性测试。
+
+#### [x] F6.3.6 三节点进程内压测与结果输出
+
+- **目标**：在同一进程启动三节点 KVServer，使用多线程 KVClient 完成基础负载和运行时开关组合。
+- **文件位置**：`tests/bench/kv_bench.cc`、`tests/bench/benchmark_support.*`、`tests/benchmark_support_test.cc`
+- **实现补充**：
+  - `kv_bench` 启动三节点进程内集群，等待唯一稳定 Leader 后开始预热。
+  - 每线程使用独立 `EventLoop` 和 `KVClient`；Put 在单客户端内串行，吞吐由多客户端获得。
+  - 严格实现 F6.3.2 的目标、负载输入、运行时参数和结果契约；至少支持 `--read-mode=local|raft-log|read-index`、`--bloom-filter=on|off`、`--group-commit=on|off`。
+  - 输出有效配置、成功数、失败数、QPS、P50/P99/P999、最小/平均/最大延迟和总耗时。
+  - 所有成功请求在测量窗口结束后统一等待，错误不得被静默丢弃。
+- **验证动作**：
+  - 每种基础负载至少验证一次完整运行和一次零请求/全失败边界运行。
+  - 验证相同种子产生相同 Key 序列，不同线程之间 Key 空间按配置隔离或共享。
+  - 验证 `repeat`、`fresh-data-dir`、`result-file` 和 text/JSON 两种输出；每次重复都能独立启动和退出。
+  - 验证进程退出后没有遗留服务端线程、端口或临时目录，失败时保留按配置生成的数据和日志路径。
+- **实现补充**：新增 `benchmark_runner`，完成自动端口分配、三节点 EventLoop/Server
+  生命周期、预置数据、warmup、固定窗口测量、重复试验和结果汇总。小型进程内集群测试
+  已覆盖 `get-missing` 的 NotFound 成功语义。
+
+#### [ ] F6.3.7 性能执行、perf 分析与报告
+
+- **目标**：产出可复核的基准数据和优化结论，不把测试调度误差当作性能提升。
+- **文件位置**：`docs/bench/README.md`、`Feature Record.md`、`AiRecord/changes/`、`AiRecord/diffs/`
+- **验证动作**：
+  - Release 构建执行四组基础负载和三类 A/B 对比，使用 `--result-file` 保留每次原始结果，并记录完整有效运行配置、样本数、失败分类和耗时。
+  - 每组使用 `--repeat>=3` 重复运行，报告中位数、离散范围和明显异常；A/B 只能比较除目标开关外其余参数完全相同的试验。
+  - 使用 `perf record -F 99 -g -p <pid> -- sleep 30` 采集读写热点，输出热点函数和结论。
+  - 文档明确说明本地读、Raft 日志读和 ReadIndex 的语义差异，不能把三种读模式混称为线性一致读。
+  - 文档明确 `get-missing` 的 NotFound 成功语义，以及进程内/外部模式、Zipf 偏斜参数和 fresh-data-dir 对结果可比性的影响。
+  - 完成后更新 Feature Record、模块文档和 AiRecord；未完成项保持 `[ ]`。
 
 ---
 

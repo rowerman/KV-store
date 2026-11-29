@@ -25,6 +25,7 @@ struct KVServerOptions {
   uint64_t raft_rpc_timeout_ms = 1000;
   TcpClientOptions tcp_client_options;
   RaftNodeOptions raft_options;
+  RaftLogOptions raft_log_options;
   LSMTOptions storage_options;
 };
 

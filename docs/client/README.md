@@ -34,7 +34,9 @@ KVClient 会动态加入 Hint 指向的 Endpoint，因此只配置部分 Followe
 
 ## 读路径
 
-- Get 显式传入 `linearizable`：true 走 KVServer 的 ReadIndex 路径，false 允许本地读。
+- 新代码使用 `KVReadMode::kLocal/kRaftLog/kReadIndex` 显式选择读路径；旧
+  `Get(key, linearizable)` 保持兼容，true 映射 ReadIndex，false 映射本地读。
+- Raft 日志读写入当前 term 的 No-Op 屏障，屏障提交并 Apply 后才读取状态机。
 - Scan 使用半开区间 `[start_key, end_key)`，结束 Key 为空表示扫描到末尾。
 - Scan limit 必须为 1-10000；结果通过 `KVClientScanResult.entries/has_more` 返回。
 - Get 和 Scan 可以并发；NotLeader、Timeout 和协议损坏会按与写路径相同的规则重试。

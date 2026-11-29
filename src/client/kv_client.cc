@@ -195,6 +195,22 @@ uint64_t GenerateClientId() {
   return client_id == 0 ? 1 : client_id;
 }
 
+void FillGetReadMode(
+    KVReadMode mode, proto::KvGetRequest* request) {
+  request->set_linearizable(mode != KVReadMode::kLocal);
+  switch (mode) {
+    case KVReadMode::kLocal:
+      request->set_read_mode(proto::KV_READ_MODE_LOCAL);
+      break;
+    case KVReadMode::kRaftLog:
+      request->set_read_mode(proto::KV_READ_MODE_RAFT_LOG);
+      break;
+    case KVReadMode::kReadIndex:
+      request->set_read_mode(proto::KV_READ_MODE_READ_INDEX);
+      break;
+  }
+}
+
 }  // namespace
 
 struct KVClient::Impl
@@ -220,7 +236,7 @@ struct KVClient::Impl
 
   struct GetOperation {
     std::string key;
-    bool linearizable = true;
+    KVReadMode read_mode = KVReadMode::kReadIndex;
     uint64_t attempts = 0;
     bool completed = false;
     KVClientGetCallback callback;
@@ -658,7 +674,7 @@ struct KVClient::Impl
 
     proto::KvGetRequest request;
     request.set_key(operation->key);
-    request.set_linearizable(operation->linearizable);
+    FillGetReadMode(operation->read_mode, &request);
     const std::weak_ptr<Impl> weak = weak_from_this();
     ClientForEndpointInLoop(NextInitialEndpointInLoop())->Call(
         kKvGetRpcMethod, request,
@@ -763,7 +779,7 @@ struct KVClient::Impl
     ++operation->attempts;
     proto::KvGetRequest request;
     request.set_key(operation->key);
-    request.set_linearizable(operation->linearizable);
+    FillGetReadMode(operation->read_mode, &request);
     const std::weak_ptr<Impl> weak = weak_from_this();
     ClientForEndpointInLoop(endpoint)->Call(
         kKvGetRpcMethod, request,
@@ -1110,6 +1126,15 @@ Status KVClient::Delete(
 Status KVClient::Get(
     std::string key, bool linearizable,
     KVClientGetCallback callback) {
+  return Get(
+      std::move(key),
+      linearizable ? KVReadMode::kReadIndex : KVReadMode::kLocal,
+      std::move(callback));
+}
+
+Status KVClient::Get(
+    std::string key, KVReadMode read_mode,
+    KVClientGetCallback callback) {
   if (callback == nullptr) {
     return Status::InvalidArgument(
         "kv client get callback is null");
@@ -1121,7 +1146,7 @@ Status KVClient::Get(
 
   auto operation = std::make_shared<Impl::GetOperation>();
   operation->key = std::move(key);
-  operation->linearizable = linearizable;
+  operation->read_mode = read_mode;
   operation->callback = std::move(callback);
   const uint64_t token = impl_->AllocateOperationToken();
 

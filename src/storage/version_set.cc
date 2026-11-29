@@ -933,8 +933,9 @@ bool PickCompaction(
 }  // namespace
 
 struct VersionSet::Impl {
-  explicit Impl(std::string path)
-      : directory(std::move(path)) {
+  Impl(std::string path, VersionSetOptions set_options)
+      : directory(std::move(path)),
+        options(std::move(set_options)) {
     compaction_pointer.fill(0);
   }
 
@@ -956,6 +957,7 @@ struct VersionSet::Impl {
   void RunBackgroundWorker();
 
   std::string directory;
+  VersionSetOptions options;
   VersionSet* owner = nullptr;
   int manifest_fd = -1;
   uint64_t manifest_number = 0;
@@ -1284,7 +1286,17 @@ Status ApplyVersionEdit(const Version& base,
 Status VersionSet::Open(
     std::string directory,
     std::unique_ptr<VersionSet>* version_set) {
-  if (version_set == nullptr || directory.empty()) {
+  return Open(
+      std::move(directory), VersionSetOptions{}, version_set);
+}
+
+Status VersionSet::Open(
+    std::string directory, VersionSetOptions options,
+    std::unique_ptr<VersionSet>* version_set) {
+  if (version_set == nullptr || directory.empty() ||
+      options.sstable_options.block_size == 0 ||
+      options.sstable_options.block_size >
+          kSSTableMaxBlockSize) {
     return Status::InvalidArgument(
         "invalid VersionSet open arguments");
   }
@@ -1296,7 +1308,8 @@ Status VersionSet::Open(
   }
 
   std::unique_ptr<Impl> impl =
-      std::make_unique<Impl>(std::move(directory));
+      std::make_unique<Impl>(
+          std::move(directory), std::move(options));
   const std::string current_path =
       JoinPath(impl->directory, "CURRENT");
   if (::access(current_path.c_str(), F_OK) == 0) {
@@ -1487,6 +1500,10 @@ const std::string& VersionSet::directory() const {
   return impl_->directory;
 }
 
+const VersionSetOptions& VersionSet::options() const {
+  return impl_->options;
+}
+
 Status VersionSet::Impl::FlushMemTable(
     const FlushRequest& request) {
   if (request.memtable == nullptr) {
@@ -1520,7 +1537,7 @@ Status VersionSet::Impl::FlushMemTable(
   const std::string table_path =
       owner->TableFileName(file_number);
 
-  SSTableBuilder builder(table_path);
+  SSTableBuilder builder(table_path, options.sstable_options);
   std::string smallest_key;
   std::string largest_key;
   bool has_entry = false;

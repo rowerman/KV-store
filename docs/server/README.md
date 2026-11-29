@@ -82,6 +82,8 @@ Leader 路由提示、幂等去重及节点生命周期管理。
 - `Get(linearizable=true)` 和普通 Scan 先投递 ReadIndexEvent。确认多数派且
   last_applied 追平后，ReadIndex 回调把 LSM 查询投递回 EventLoop，避免阻塞 Raft
   Actor。
+- `KvGetRequest.read_mode` 未设置时回退旧 `linearizable` 字段；显式 Raft 日志读使用
+  独立 No-Op 屏障和超时，ReadIndex 继续使用自己的多数派确认超时。
 - `Get(linearizable=false)` 在 RPC IO 线程直接读取本地 LSM，可能读到 Follower 的
   旧状态。
 - Scan 使用半开区间 `[start_key, end_key)`；limit 必须为 1-10000，通过读取
@@ -107,6 +109,8 @@ Leader 路由提示、幂等去重及节点生命周期管理。
 - 可执行目标为 `raftkv_server`，静态库目标为 `raftkv_server_lib`。
 - 必填参数：`--id`、`--addr`、`--peers`、`--data-dir`。
 - 可选参数：`--listen-ip`、`--rpc-io-threads`、`--help`。
+- `--config` 加载完整运行配置档；配置档必须包含全部 Raft、RaftLog、LSM、TCP 和
+  Group Commit 参数，缺项、重复或未知项都会拒绝。
 - `--peers` 必须包含本节点；命令行中本地 ID 对应的 Host/Port 可由 `--addr` 覆盖，
   其余节点作为远程 Raft Peers。
 - 进程在创建 Raft/LSM 线程前阻塞 SIGINT/SIGTERM。独立线程通过 sigwait 接收信号并

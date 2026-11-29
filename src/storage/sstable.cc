@@ -378,9 +378,10 @@ Status DecodeFooter(Slice encoded, Footer* footer) {
 }  // namespace
 
 struct SSTableBuilder::Impl {
-  Impl(std::string file_path, size_t target_block_size)
+  Impl(std::string file_path, SSTableBuilderOptions options)
       : path(std::move(file_path)),
-        block_size(target_block_size) {}
+        block_size(options.block_size),
+        enable_bloom_filter(options.enable_bloom_filter) {}
 
   ~Impl() {
     if (fd >= 0) {
@@ -483,6 +484,7 @@ struct SSTableBuilder::Impl {
 
   std::string path;
   size_t block_size;
+  bool enable_bloom_filter = true;
   int fd = -1;
   uint64_t file_offset = 0;
   bool finished = false;
@@ -499,10 +501,19 @@ struct SSTableBuilder::Impl {
   uint64_t entry_count = 0;
 };
 
-SSTableBuilder::SSTableBuilder(std::string path,
-                               size_t block_size)
+SSTableBuilder::SSTableBuilder(std::string path)
+    : SSTableBuilder(std::move(path), SSTableBuilderOptions{}) {}
+
+SSTableBuilder::SSTableBuilder(
+    std::string path, SSTableBuilderOptions options)
     : impl_(std::make_unique<Impl>(
-          std::move(path), block_size)) {}
+          std::move(path), options)) {}
+
+SSTableBuilder::SSTableBuilder(
+    std::string path, size_t block_size)
+    : SSTableBuilder(
+          std::move(path),
+          SSTableBuilderOptions{true, block_size}) {}
 
 SSTableBuilder::~SSTableBuilder() = default;
 
@@ -560,8 +571,9 @@ Status SSTableBuilder::Add(const InternalKey& key, Slice value) {
   impl.last_key = key;
   impl.has_last_key = true;
 
-  if (!impl.has_bloom_key ||
-      impl.bloom_last_user_key != key.user_key) {
+  if (impl.enable_bloom_filter &&
+      (!impl.has_bloom_key ||
+       impl.bloom_last_user_key != key.user_key)) {
     impl.bloom_user_keys.push_back(key.user_key);
     impl.bloom_last_user_key = key.user_key;
     impl.has_bloom_key = true;
@@ -584,25 +596,28 @@ Status SSTableBuilder::Finish() {
   }
 
   std::string filter_payload;
-  if (status.ok()) {
+  std::string filter_block;
+  if (status.ok() && impl.enable_bloom_filter) {
     std::vector<Slice> bloom_keys;
     bloom_keys.reserve(impl.bloom_user_keys.size());
     for (const std::string& key : impl.bloom_user_keys) {
       bloom_keys.emplace_back(key);
     }
     status = BloomFilter::Build(bloom_keys, &filter_payload);
+    if (status.ok()) {
+      status = AppendBlock(Slice(filter_payload), &filter_block);
+    }
   }
-
   Footer footer;
-  std::string filter_block;
-  if (status.ok()) {
-    status = AppendBlock(Slice(filter_payload), &filter_block);
-  }
   if (status.ok()) {
     footer.filter_offset = impl.file_offset;
-    status = impl.WriteAll(Slice(filter_block));
-    footer.filter_size =
-        static_cast<uint64_t>(filter_block.size());
+    if (impl.enable_bloom_filter) {
+      status = impl.WriteAll(Slice(filter_block));
+      footer.filter_size =
+          static_cast<uint64_t>(filter_block.size());
+    } else {
+      footer.filter_size = 0;
+    }
   }
 
   std::string index_payload;
@@ -801,25 +816,30 @@ Status SSTableReader::Open(
   if (status.ok()) {
     status = DecodeFooter(Slice(footer_data), &footer);
   }
+  const bool no_filter =
+      footer.filter_size == 0 &&
+      footer.filter_offset == footer.index_offset;
+  const bool valid_filter =
+      footer.filter_size >= kSSTableBlockTrailerSize &&
+      footer.filter_size <=
+          kSSTableMaxBlockSize + kSSTableBlockTrailerSize &&
+      RangeFits(footer.filter_offset, footer.filter_size,
+                footer_offset) &&
+      footer.filter_offset + footer.filter_size ==
+          footer.index_offset;
   if (status.ok() &&
-      (footer.filter_size < kSSTableBlockTrailerSize ||
+      ((!no_filter && !valid_filter) ||
        footer.index_size < kSSTableBlockTrailerSize ||
-       footer.filter_size >
-           kSSTableMaxBlockSize + kSSTableBlockTrailerSize ||
        footer.index_size >
            kSSTableMaxBlockSize + kSSTableBlockTrailerSize ||
-       !RangeFits(footer.filter_offset, footer.filter_size,
-                  footer_offset) ||
        !RangeFits(footer.index_offset, footer.index_size,
                   footer_offset) ||
-       footer.filter_offset + footer.filter_size !=
-           footer.index_offset ||
        footer.index_offset + footer.index_size != footer_offset)) {
     status = Status::Corruption("invalid sstable footer ranges");
   }
 
   std::string filter_payload;
-  if (status.ok()) {
+  if (status.ok() && footer.filter_size != 0) {
     std::string filter_block;
     status = ReadRange(fd, footer.filter_offset,
                        static_cast<size_t>(footer.filter_size),
@@ -896,7 +916,8 @@ Status SSTableReader::Get(Slice user_key,
   if (result == nullptr) {
     return Status::InvalidArgument("sstable lookup result is null");
   }
-  if (!BloomFilter::KeyMayMatch(
+  if (!impl_->filter_payload.empty() &&
+      !BloomFilter::KeyMayMatch(
           user_key, Slice(impl_->filter_payload))) {
     return Status::NotFound("sstable key not found");
   }
@@ -951,6 +972,10 @@ SSTableReader::NewIterator() const {
 
 uint64_t SSTableReader::EntryCount() const {
   return impl_->footer.entry_count;
+}
+
+bool SSTableReader::HasBloomFilter() const {
+  return impl_->footer.filter_size != 0;
 }
 
 const std::string& SSTableReader::path() const {
