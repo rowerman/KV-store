@@ -21,6 +21,8 @@
 - Poller 必须比所有注册的 Channel 存活更久。
 - `Poll()` 只填充带 `revents` 的活跃 Channel，随后由事件循环调用
   `HandleEvent()` 分发回调。
+- `TcpConnection` 通过 `Channel::Tie` 绑定自身生命周期。`EventLoop` 在分发整批
+  活跃事件前锁住全部已绑定 owner，避免一个回调停止服务时释放同批待处理连接。
 - Channel 回调在调用 `Poll()` 的 IO 线程同步执行，上层不能在其中运行长耗时任务。
 - `EPOLLRDHUP` 会进入读回调；读操作返回 0 时必须由连接层执行关闭和清理。
 - ET 模式下读回调必须持续读取直到 `EAGAIN`，否则未读数据可能不再触发事件。
@@ -39,6 +41,8 @@
 - `TcpConnection` 的读、写、关闭和错误回调只在所属 IO EventLoop 线程执行。
 - `MessageCallback` 接收的 `Buffer*` 仅在当前回调期间有效，回调应读取并消费数据。
 - `Send` 和 `Shutdown` 可从任意线程调用；跨线程数据会复制后投递到连接线程。
+- socket 写入统一使用 `MSG_NOSIGNAL`；对端关闭时应返回 `EPIPE` 并走连接错误回调，
+  不能触发进程级 SIGPIPE。
 - 输出缓冲超过高水位时应暂停继续生产数据；写完成回调表示输出缓冲已经排空。
 - 连接关闭只通知一次，关闭后 Channel 先注销，随后才关闭 fd。
 - `TcpServer` 的回调配置必须在 `Start` 前完成。

@@ -85,6 +85,32 @@ TEST(TcpConnectionTest, ReadCallbackReceivesData) {
   connection->ForceClose();
 }
 
+TEST(TcpConnectionTest, ReadCallbackCanReleaseLastConnectionOwner) {
+  EventLoop loop;
+  SocketPair pair;
+  ASSERT_TRUE(pair.Open());
+  ASSERT_TRUE(SetNonBlocking(pair.owned_fd).ok());
+
+  TcpConnectionPtr connection = std::make_shared<TcpConnection>(
+      &loop, "connection", pair.owned_fd, "peer");
+  pair.owned_fd = -1;
+  std::weak_ptr<TcpConnection> observer = connection;
+  std::string received;
+  connection->SetMessageCallback(
+      [&](const TcpConnectionPtr&, Buffer* buffer) {
+        received = buffer->RetrieveAllAsString();
+        connection.reset();
+        loop.Quit();
+      });
+  connection->ConnectEstablished();
+
+  ASSERT_EQ(::write(pair.peer.get(), "release", 7), 7);
+  loop.Loop();
+
+  EXPECT_EQ(received, "release");
+  EXPECT_TRUE(observer.expired());
+}
+
 TEST(TcpConnectionTest, SendFromOtherThreadReachesPeer) {
   EventLoop loop;
   SocketPair pair;
@@ -183,6 +209,30 @@ TEST(TcpConnectionTest, ShutdownClosesPeerWriteDirection) {
 
   EXPECT_EQ(read_result.get(), 0);
   connection->ForceClose();
+}
+
+TEST(TcpConnectionTest, SendAfterPeerCloseDoesNotRaiseSigpipe) {
+  EventLoop loop;
+  SocketPair pair;
+  ASSERT_TRUE(pair.Open());
+  ASSERT_TRUE(SetNonBlocking(pair.owned_fd).ok());
+
+  auto connection = std::make_shared<TcpConnection>(
+      &loop, "connection", pair.owned_fd, "peer");
+  pair.owned_fd = -1;
+  connection->SetConnectionCallback(
+      [&](const TcpConnectionPtr& current) {
+        if (current->State() == TcpConnectionState::kDisconnected) {
+          loop.Quit();
+        }
+      });
+  connection->ConnectEstablished();
+  pair.peer.reset();
+
+  connection->Send(Slice("closed-peer"));
+  loop.Loop();
+
+  EXPECT_EQ(connection->State(), TcpConnectionState::kDisconnected);
 }
 
 TEST(TcpConnectionTest, HighWaterAndWriteCompleteCallbacksFire) {

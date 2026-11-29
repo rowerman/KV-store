@@ -3,6 +3,7 @@
 
 #include <cstdint>
 #include <functional>   // 提供 std::function，用于包装回调函数
+#include <memory>
 #include <sys/epoll.h>  // 提供 EPOLLIN, EPOLLOUT 等宏
 
 namespace raftkv {
@@ -60,6 +61,12 @@ class Channel {
   // 主动从 Poller 删除。
   void Remove();
 
+  // 绑定 Channel 所属对象，事件分发期间保持其存活。
+  void Tie(const std::shared_ptr<void>& owner);
+
+  // 尝试获取当前 owner，供 EventLoop 在整批事件分发前保活。
+  std::shared_ptr<void> LockOwner() const;
+
  private:
   friend class EpollPoller;
 
@@ -79,6 +86,8 @@ class Channel {
   EventCallback write_callback_;
   EventCallback close_callback_;
   EventCallback error_callback_;
+  std::weak_ptr<void> tie_;
+  bool tied_ = false;
 };
 
 }  // namespace raftkv

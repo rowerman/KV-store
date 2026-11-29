@@ -459,17 +459,19 @@ TEST(RaftConfChangeTest, RejectsSecondUncommittedChange) {
 TEST(RaftConfChangeTest, AddsNodesCatchesUpAndParticipatesInElection) {
   ClusterOptions options;
   options.snapshot_threshold_entries = 3;
-  options.election_timeout_min_ms = 220;
-  options.election_timeout_max_ms = 280;
+  options.election_timeout_min_ms = 1000;
+  options.election_timeout_max_ms = 1400;
   Cluster cluster(options);
-  const uint32_t original_leader_id = cluster.WaitLeader();
+  const uint32_t original_leader_id = cluster.WaitLeader(10s);
 
   std::vector<std::string> commands;
   for (int i = 0; i < 12; ++i) {
     const std::string command = "value-" + std::to_string(i);
     commands.push_back(command);
-    ASSERT_TRUE(
-        cluster.Propose(original_leader_id, command).ok());
+    const Status status =
+        cluster.Propose(original_leader_id, command);
+    ASSERT_TRUE(status.ok())
+        << "command=" << command << " status=" << status.ToString();
   }
   ASSERT_TRUE(cluster.DriveUntil([&]() {
     return cluster.Node(original_leader_id)

@@ -62,6 +62,7 @@ void EventLoop::Loop() {
   }
 
   std::vector<Channel*> active_channels;
+  std::vector<std::shared_ptr<void>> active_owners;
   while (!quit_.load(std::memory_order_relaxed)) {
     // eventfd 和 timerfd 均为注册事件，-1 不会导致永不唤醒。
     const int active_count = poller_.Poll(-1, &active_channels);
@@ -70,10 +71,18 @@ void EventLoop::Loop() {
                               "epoll_wait");
     }
 
-    // 先处理 IO 和定时器事件，再执行本轮排队的普通任务。
+    // 同一批回调可能停止并移除其他连接，先保活整批已绑定的 Channel owner。
+    active_owners.clear();
+    active_owners.reserve(active_channels.size());
     for (Channel* channel : active_channels) {
-      channel->HandleEvent();
+      active_owners.push_back(channel->LockOwner());
     }
+
+    // 先处理 IO 和定时器事件，再执行本轮排队的普通任务。
+    for (size_t index = 0; index < active_channels.size(); ++index) {
+      active_channels[index]->HandleEvent();
+    }
+    active_owners.clear();
     DoPendingFunctors();
   }
   DoPendingFunctors();

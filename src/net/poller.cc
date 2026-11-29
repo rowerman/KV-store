@@ -72,7 +72,25 @@ void Channel::DisableAll() {
   Update();
 }
 
+void Channel::Tie(const std::shared_ptr<void>& owner) {
+  tie_ = owner;
+  tied_ = true;
+}
+
+std::shared_ptr<void> Channel::LockOwner() const {
+  return tied_ ? tie_.lock() : std::shared_ptr<void>();
+}
+
 void Channel::HandleEvent() {
+  // 回调可能释放 Channel 的拥有者，先锁住对象直到本次分发结束。
+  std::shared_ptr<void> guard;
+  if (tied_) {
+    guard = tie_.lock();
+    if (guard == nullptr) {
+      return;
+    }
+  }
+
   const uint32_t revents = revents_;
   revents_ = kNoneEvent;
 

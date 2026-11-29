@@ -82,8 +82,8 @@ KVServerOptions ServerOptions(
   options.listen_ip = "127.0.0.1";
   options.data_directory =
       directory.Path("node-" + std::to_string(node_id));
-  options.raft_options.election_timeout_min_ms = 100;
-  options.raft_options.election_timeout_max_ms = 200;
+  options.raft_options.election_timeout_min_ms = 800;
+  options.raft_options.election_timeout_max_ms = 1200;
   options.raft_options.heartbeat_interval_ms = 30;
   options.raft_options.read_index_timeout_ms = 1000;
   return options;
@@ -881,15 +881,31 @@ TEST(KVClientTest, ThreeNodesServeKvRequestsThroughSdk) {
           return;
         }
         uint32_t leader_id = 0;
+        RaftNodeStatus leader_status;
         for (uint32_t index = 0; index < kNodeCount; ++index) {
           const RaftNodeStatus status =
               servers[index]->GetRaftStatus();
           if (status.role == Role::kLeader) {
+            if (leader_id != 0) {
+              return;
+            }
             leader_id = index + 1;
+            leader_status = status;
           }
         }
-        if (leader_id == 0) {
+        if (leader_id == 0 || leader_status.commit_index == 0 ||
+            leader_status.last_applied == 0) {
           return;
+        }
+        for (uint32_t index = 0; index < kNodeCount; ++index) {
+          const RaftNodeStatus status =
+              servers[index]->GetRaftStatus();
+          if (status.current_term != leader_status.current_term ||
+              status.leader_id != leader_id ||
+              status.commit_index < leader_status.commit_index ||
+              status.last_applied < leader_status.commit_index) {
+            return;
+          }
         }
         uint32_t follower_id = 0;
         for (uint32_t index = 0; index < kNodeCount; ++index) {

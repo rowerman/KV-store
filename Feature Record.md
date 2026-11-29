@@ -416,7 +416,7 @@ sudo apt install -y \
   完全一致。相关 Debug、ASan/UBSan、TSan 测试 21/21 通过，F6.1 新增用例 TSan
   连续重复 10 轮通过。
 
-### [ ] F6.2 ASan / UBSan / TSan 全量稳定性扫描
+### [x] F6.2 ASan / UBSan / TSan 全量稳定性扫描
 
 - **目标**：消灭隐藏的野指针、内存泄漏与多线程 Data Race。
 - **执行命令**：
@@ -430,6 +430,13 @@ ctest --test-dir build-asan --output-on-failure
 cmake -B build-tsan -G Ninja -DENABLE_TSAN=ON && cmake --build build-tsan
 ctest --test-dir build-tsan --output-on-failure
 ```
+
+- **实现补充**：ASan/UBSan 与 TSan 全量 236/236 通过。全量重复发现并修复两类真实
+  网络缺陷：同一批 epoll 回调中停止服务端会导致其他 TcpConnection 的 Channel
+  use-after-free；对端关闭后 socket `write()` 会触发 SIGPIPE。Channel 现在通过
+  owner guard 支持整批事件生命周期保活，socket 写入统一使用 `MSG_NOSIGNAL`。
+  同时修正测试中过紧的 Leader 等待与选举窗口，避免把 Sanitizer 调度开销误判为
+  业务失败。相关并发套件重复 10–50 轮通过，Debug、ASan/UBSan、TSan 均稳定。
 
 ### [ ] F6.3 多线程压测工具与性能优化对比报告
 

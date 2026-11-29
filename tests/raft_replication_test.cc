@@ -354,7 +354,7 @@ bool WaitForStableLeader(Cluster* cluster) {
         }
         return true;
       },
-      3s);
+      10s);
 }
 
 std::string ClusterDiagnostics(Cluster* cluster) {
@@ -431,7 +431,8 @@ TEST(RaftReplicationTest, LeaderCommitsNoopOnAllNodes) {
   Cluster cluster(3, ClusterOptions{});
   cluster.Start();
 
-  ASSERT_TRUE(WaitForStableLeader(&cluster));
+  ASSERT_TRUE(WaitForStableLeader(&cluster))
+      << ClusterDiagnostics(&cluster);
   const uint32_t leader_id = cluster.LeaderId().value();
   for (uint32_t node_id = 1; node_id <= 3; ++node_id) {
     const RaftNodeStatus status =
@@ -457,7 +458,8 @@ TEST(RaftReplicationTest, ReplicatesFiveHundredEntriesThroughFaults) {
   options.election_timeout_max_ms = 900;
   Cluster cluster(3, options);
   cluster.Start();
-  ASSERT_TRUE(WaitForStableLeader(&cluster));
+  ASSERT_TRUE(WaitForStableLeader(&cluster))
+      << ClusterDiagnostics(&cluster);
   const uint32_t leader_id = cluster.LeaderId().value();
   const uint64_t base_last_index =
       cluster.Node(leader_id)->GetStatus().last_log_index;
@@ -642,7 +644,8 @@ TEST(RaftReplicationTest, RepairsConflictingSuffixFromConflictIndex) {
 TEST(RaftReplicationTest, FailsUncommittedProposalAfterLeaderStepdown) {
   Cluster cluster(3, ClusterOptions{});
   cluster.Start();
-  ASSERT_TRUE(WaitForStableLeader(&cluster));
+  ASSERT_TRUE(WaitForStableLeader(&cluster))
+      << ClusterDiagnostics(&cluster);
   const uint32_t old_leader = cluster.LeaderId().value();
   const uint64_t old_term =
       cluster.Node(old_leader)->GetStatus().current_term;

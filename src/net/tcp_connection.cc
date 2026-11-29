@@ -67,6 +67,8 @@ void TcpConnection::ConnectEstablished() {
     return;
   }
 
+  // Channel 回调期间即使连接被移除，也必须等 HandleEvent 返回后析构。
+  channel_.Tie(shared_from_this());
   const std::weak_ptr<TcpConnection> weak = weak_from_this();
   channel_.SetReadCallback([weak] {
     if (auto connection = weak.lock()) {
@@ -170,8 +172,8 @@ void TcpConnection::HandleWrite() {
 
   while (output_buffer_.ReadableBytes() > 0) {
     const ssize_t bytes_written =
-        ::write(fd_, output_buffer_.Peek(),
-                output_buffer_.ReadableBytes());
+        ::send(fd_, output_buffer_.Peek(),
+               output_buffer_.ReadableBytes(), MSG_NOSIGNAL);
     if (bytes_written > 0) {
       output_buffer_.Retrieve(static_cast<size_t>(bytes_written));
       continue;
@@ -227,7 +229,7 @@ void TcpConnection::SendInLoop(const char* data, size_t len) {
       output_buffer_.ReadableBytes() == 0) {
     while (written < len) {
       const ssize_t result =
-          ::write(fd_, data + written, len - written);
+          ::send(fd_, data + written, len - written, MSG_NOSIGNAL);
       if (result > 0) {
         written += static_cast<size_t>(result);
         continue;
