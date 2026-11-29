@@ -175,6 +175,158 @@ TEST(KVServerTest, ValidatesOptionsAndLifecycle) {
   EXPECT_EQ(server->Start().code(), Code::kInvalidArgument);
 }
 
+TEST(KVServerTest, ReportsStatusAndServesLocalScan) {
+  TempDir directory;
+  EventLoop loop;
+  std::unique_ptr<KVServer> server;
+  ASSERT_TRUE(KVServer::Create(
+      &loop, SingleNodeOptions(directory), &server).ok());
+  ASSERT_TRUE(server->Start().ok());
+
+  RpcClient client(
+      &loop, "status-local-scan", "127.0.0.1", server->Port());
+  client.Connect();
+
+  bool finished = false;
+  bool status_checked = false;
+  bool scan_checked = false;
+  std::string failure;
+  std::string stage = "waiting for leader";
+  const auto finish = [&] {
+    if (finished) {
+      return;
+    }
+    finished = true;
+    client.Disconnect();
+    server->Stop();
+    loop.Quit();
+  };
+  const auto fail = [&](const std::string& message) {
+    if (failure.empty()) {
+      failure = message;
+    }
+    finish();
+  };
+
+  auto leader_timer = std::make_shared<TimerId>(0);
+  *leader_timer = loop.RunEvery(
+      10, [&, leader_timer] {
+        if (finished ||
+            server->GetRaftStatus().role != Role::kLeader) {
+          return;
+        }
+        loop.CancelTimer(*leader_timer);
+        stage = "connecting client";
+        auto connected_timer = std::make_shared<TimerId>(0);
+        *connected_timer = loop.RunEvery(
+            10, [&, connected_timer] {
+              if (!client.Connected()) {
+                return;
+              }
+              loop.CancelTimer(*connected_timer);
+              stage = "put fixture";
+              proto::KvPutRequest put;
+              put.set_client_id(900);
+              put.set_seq_num(1);
+              put.set_key("local-key");
+              put.set_value("local-value");
+              client.Call(
+                  kKvPutRpcMethod, put,
+                  [&](Status status, const RpcFrame& frame) {
+                    proto::KvPutResponse response;
+                    if (!status.ok() ||
+                        !response.ParseFromString(frame.payload) ||
+                        response.status() != proto::STATUS_CODE_OK) {
+                      fail("put fixture failed");
+                      return;
+                    }
+
+                    stage = "status";
+                    proto::KvStatusRequest status_request;
+                    client.Call(
+                        kKvStatusRpcMethod, status_request,
+                        [&](Status status_result,
+                            const RpcFrame& status_frame) {
+                          proto::KvStatusResponse status_response;
+                          if (!status_result.ok() ||
+                              !status_response.ParseFromString(
+                                  status_frame.payload) ||
+                              status_response.status() !=
+                                  proto::STATUS_CODE_OK ||
+                              status_response.node_id() != 1 ||
+                              status_response.role() !=
+                                  proto::KV_NODE_ROLE_LEADER ||
+                              status_response.leader_id() != 1 ||
+                              !status_response.running()) {
+                            fail("status response mismatch");
+                            return;
+                          }
+                          status_checked = true;
+
+                          stage = "local scan";
+                          proto::KvScanRequest scan;
+                          scan.set_start_key("");
+                          scan.set_end_key("");
+                          scan.set_limit(10);
+                          scan.set_local_read(true);
+                          client.Call(
+                              kKvScanRpcMethod, scan,
+                              [&](Status scan_status,
+                                  const RpcFrame& scan_frame) {
+                                proto::KvScanResponse scan_response;
+                                if (!scan_status.ok() ||
+                                    !scan_response.ParseFromString(
+                                        scan_frame.payload) ||
+                                    scan_response.status() !=
+                                        proto::STATUS_CODE_OK ||
+                                    scan_response.entries_size() != 1 ||
+                                    scan_response.entries(0).key() !=
+                                        "local-key" ||
+                                    scan_response.entries(0).value() !=
+                                        "local-value") {
+                                  std::ostringstream detail;
+                                  detail
+                                      << "local scan response mismatch"
+                                      << " transport="
+                                      << scan_status.ToString()
+                                      << " parsed="
+                                      << scan_response.IsInitialized()
+                                      << " business="
+                                      << static_cast<int>(
+                                             scan_response.status())
+                                      << " entries="
+                                      << scan_response.entries_size();
+                                  if (scan_response.entries_size() > 0) {
+                                    detail
+                                        << " key="
+                                        << scan_response.entries(0).key()
+                                        << " value="
+                                        << scan_response.entries(0).value();
+                                  }
+                                  fail(detail.str());
+                                  return;
+                                }
+                                scan_checked = true;
+                                finish();
+                              },
+                              2000);
+                        },
+                        2000);
+                  },
+                  2000);
+            });
+      });
+
+  loop.RunAfter(5000, [&] {
+    fail("status/local scan test timed out at " + stage);
+  });
+  loop.Loop();
+
+  EXPECT_TRUE(failure.empty()) << failure;
+  EXPECT_TRUE(status_checked);
+  EXPECT_TRUE(scan_checked);
+}
+
 TEST(KVServerTest, ThreeNodesServeKvRequestsOverTcp) {
   constexpr uint32_t kNodeCount = 3;
   TempDir directory;

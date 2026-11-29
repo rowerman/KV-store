@@ -146,6 +146,13 @@ TEST(LSMTreeTest, ScansAcrossMemTablesAndCompactedFiles) {
   }
   EXPECT_EQ(rows.size(), static_cast<size_t>(expected_visible));
 
+  ASSERT_TRUE(
+      tree->Scan(KeyFor(20), "", 100, &rows).ok());
+  ASSERT_EQ(rows.size(), 3U);
+  EXPECT_EQ(rows[0].first, KeyFor(20));
+  EXPECT_EQ(rows[1].first, KeyFor(21));
+  EXPECT_EQ(rows[2].first, KeyFor(22));
+
   std::vector<std::pair<std::string, std::string>> unchanged =
       {{"unchanged", "unchanged"}};
   EXPECT_EQ(

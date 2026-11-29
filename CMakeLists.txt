@@ -185,6 +185,15 @@ add_test(NAME raftkv_cli_requires_endpoints COMMAND raftkv_cli)
 set_tests_properties(raftkv_cli_requires_endpoints PROPERTIES
   WILL_FAIL TRUE
 )
+add_test(
+  NAME raftkv_cli_missing_commands_file
+  COMMAND raftkv_cli
+    --endpoints=127.0.0.1:1
+    --commands=${CMAKE_CURRENT_BINARY_DIR}/missing-commands.cmd
+)
+set_tests_properties(raftkv_cli_missing_commands_file PROPERTIES
+  WILL_FAIL TRUE
+)
 
 add_executable(smoke_test tests/smoke_test.cc)
 target_link_libraries(smoke_test PRIVATE

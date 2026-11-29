@@ -74,18 +74,22 @@ Leader 路由提示、幂等去重及节点生命周期管理。
 
 - `KVServer` 独占 RpcServer、LSMTree 和 RaftNode，借用调用方创建的 EventLoop。
   RaftNode 和 KVStateMachine 必须先于 LSMTree 销毁。
-- 客户端 RPC 固定为 Put 201、Delete 202、Get 203、Scan 204。
+- 客户端 RPC 固定为 Put 201、Delete 202、Get 203、Scan 204、Status 205。
 - 写请求在 RPC IO 线程完成解码和 client_id/seq_num 校验，编码为 KvCommand 后投递
   ProposeEvent。只有日志提交并 Apply 后才返回业务成功。
 - 重复写使用相同 client_id/seq_num 会重复形成日志，但 SessionTable 会跳过第二次
   存储写入，因此客户端超时重试不会覆盖第一次结果。
-- `Get(linearizable=true)` 和全部 Scan 先投递 ReadIndexEvent。确认多数派且
+- `Get(linearizable=true)` 和普通 Scan 先投递 ReadIndexEvent。确认多数派且
   last_applied 追平后，ReadIndex 回调把 LSM 查询投递回 EventLoop，避免阻塞 Raft
   Actor。
 - `Get(linearizable=false)` 在 RPC IO 线程直接读取本地 LSM，可能读到 Follower 的
   旧状态。
 - Scan 使用半开区间 `[start_key, end_key)`；limit 必须为 1-10000，通过读取
-  limit+1 条计算 has_more。
+  limit+1 条计算 has_more。`end_key` 为空表示扫描到末尾。
+- `KvScanRequest.local_read=true` 直接读取当前节点 LSM，不执行 ReadIndex，可能返回
+  旧数据，仅供集群诊断和副本比对。
+- Status 返回节点 ID、Raft 角色、Leader ID、Term、Commit、Apply 和运行状态，不修改
+  Raft 状态，也不参与共识。
 - 业务结果始终通过正常 RPC 响应中的 StatusCode 返回；只有请求 Protobuf 损坏时
   才使用帧级 InvalidArgument。
 - NotLeader 响应根据 RaftNodeStatus.leader_id 填写 `leader_hint=host:port`；未知
@@ -95,7 +99,7 @@ Leader 路由提示、幂等去重及节点生命周期管理。
   RpcServer。
 - Stop 不持生命周期锁等待 Raft Actor，使用 stopping/stopped 和条件变量支持并发、
   重复调用。
-- RpcServer 的四类客户端 Handler 捕获 Impl 弱引用，KVServer 销毁后不会访问悬空
+- RpcServer 的五类客户端 Handler 捕获 Impl 弱引用，KVServer 销毁后不会访问悬空
   状态。
 
 ## 服务端主程序

@@ -593,7 +593,7 @@ Status LSMTree::Impl::ScanLocked(
     const std::string& end_key,
     size_t limit,
     std::vector<std::pair<std::string, std::string>>* out) {
-  if (start_key >= end_key) {
+  if (!end_key.empty() && start_key >= end_key) {
     return Status::InvalidArgument(
         "scan range is empty or reversed");
   }
@@ -636,7 +636,8 @@ Status LSMTree::Impl::ScanLocked(
     return iterator.status();
   }
   while (iterator.Valid() && rows.size() < limit) {
-    if (iterator.key().user_key >= end_key) {
+    if (!end_key.empty() &&
+        iterator.key().user_key >= end_key) {
       break;
     }
     rows.emplace_back(

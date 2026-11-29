@@ -201,11 +201,23 @@ struct KVServer::Impl
     if (!status.ok()) {
       return status;
     }
-    return rpc_server->RegisterMethod(
+    status = rpc_server->RegisterMethod(
         kKvScanRpcMethod,
         [weak](const RpcFrame& frame, RpcReplyCallback done) {
           if (auto impl = weak.lock()) {
             impl->HandleScan(frame, std::move(done));
+          } else {
+            done(Status::Timeout("kv server is stopped"), nullptr);
+          }
+        });
+    if (!status.ok()) {
+      return status;
+    }
+    return rpc_server->RegisterMethod(
+        kKvStatusRpcMethod,
+        [weak](const RpcFrame& frame, RpcReplyCallback done) {
+          if (auto impl = weak.lock()) {
+            impl->HandleStatus(frame, std::move(done));
           } else {
             done(Status::Timeout("kv server is stopped"), nullptr);
           }
@@ -468,6 +480,12 @@ struct KVServer::Impl
           Status::InvalidArgument("scan limit is invalid"));
       return;
     }
+    if (request.local_read()) {
+      ReadScan(
+          request.start_key(), request.end_key(), request.limit(),
+          std::move(done));
+      return;
+    }
 
     const std::weak_ptr<Impl> weak = weak_from_this();
     ReadIndexCallback completion =
@@ -537,6 +555,40 @@ struct KVServer::Impl
       proto::KvEntry* entry = response.add_entries();
       entry->set_key(row.first);
       entry->set_value(row.second);
+    }
+    done(Status::OK(), &response);
+  }
+
+  void HandleStatus(
+      const RpcFrame& frame, RpcReplyCallback done) {
+    proto::KvStatusRequest request;
+    if (!request.ParseFromString(frame.payload)) {
+      done(Status::InvalidArgument("invalid status request"), nullptr);
+      return;
+    }
+
+    const RaftNodeStatus status = raft_node->GetStatus();
+    proto::KvStatusResponse response;
+    response.set_status(proto::STATUS_CODE_OK);
+    response.set_node_id(local_node.node_id);
+    response.set_leader_id(status.leader_id);
+    response.set_current_term(status.current_term);
+    response.set_commit_index(status.commit_index);
+    response.set_last_applied(status.last_applied);
+    response.set_running(status.running);
+    switch (status.role) {
+      case Role::kFollower:
+        response.set_role(proto::KV_NODE_ROLE_FOLLOWER);
+        break;
+      case Role::kPreCandidate:
+        response.set_role(proto::KV_NODE_ROLE_PRE_CANDIDATE);
+        break;
+      case Role::kCandidate:
+        response.set_role(proto::KV_NODE_ROLE_CANDIDATE);
+        break;
+      case Role::kLeader:
+        response.set_role(proto::KV_NODE_ROLE_LEADER);
+        break;
     }
     done(Status::OK(), &response);
   }

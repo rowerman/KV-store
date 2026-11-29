@@ -155,7 +155,8 @@
   `last_sequence` 的记录已经落盘，会被跳过。
 - Get 顺序为 Active、Immutable 新到旧、L0 新到旧、L1-L3；最新墓碑返回 NotFound。
 - Scan 使用半开区间 `[start, end)`，通过 MergingIterator 合并 Active、Immutable 和
-  全部 SSTable，墓碑不输出。
+  全部 SSTable，墓碑不输出；`end` 为空表示不设上界，`start >= end` 仅在上界
+  非空时判定为非法区间。
 - SSTableReader 按文件编号缓存，所有 Reader 共享 LSMTree 的 LRU Block Cache。
 - Checkpoint 先强制 Flush Active MemTable 并等待全部后台任务，再对 CURRENT、
   MANIFEST 和全部活跃 SSTable 创建硬链接；不复制数据，也不包含 WAL。

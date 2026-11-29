@@ -62,6 +62,32 @@ message KvScanRequest {
   bytes start_key = 1;
   bytes end_key = 2;
   uint32 limit = 3;
+  // true 表示只扫描当前节点本地 LSM，仅用于诊断；默认走 ReadIndex。
+  bool local_read = 4;
+}
+
+// KVServer 节点的 Raft 角色。
+enum KvNodeRole {
+  KV_NODE_ROLE_UNKNOWN = 0;
+  KV_NODE_ROLE_FOLLOWER = 1;
+  KV_NODE_ROLE_PRE_CANDIDATE = 2;
+  KV_NODE_ROLE_CANDIDATE = 3;
+  KV_NODE_ROLE_LEADER = 4;
+}
+
+// 本地节点状态查询；仅用于运维和演练。
+message KvStatusRequest {}
+
+message KvStatusResponse {
+  StatusCode status = 1;
+  uint32 node_id = 2;
+  KvNodeRole role = 3;
+  uint32 leader_id = 4;
+  uint64 current_term = 5;
+  uint64 commit_index = 6;
+  uint64 last_applied = 7;
+  bool running = 8;
+  string message = 9;
 }
 
 // Put 响应。

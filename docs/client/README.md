@@ -40,6 +40,7 @@ KVClient 会动态加入 Hint 指向的 Endpoint，因此只配置部分 Followe
 - Get 和 Scan 可以并发；NotLeader、Timeout 和协议损坏会按与写路径相同的规则重试。
 - 业务 NotFound、InvalidArgument、Internal 不重试；NotLeader 在重试耗尽后保留
   Leader Hint 文本供调用方诊断。
+- `ScanLocal` 直接扫描目标节点本地 LSM，可能读到旧数据，仅供运维和集群副本比对。
 
 ## raftkv_cli
 
@@ -47,7 +48,8 @@ KVClient 会动态加入 Hint 指向的 Endpoint，因此只配置部分 Followe
 raftkv_cli \
   --endpoints=127.0.0.1:8001,127.0.0.1:8002,127.0.0.1:8003 \
   --timeout-ms=2000 \
-  --max-retries=3
+  --max-retries=3 \
+  --commands=/tmp/commands.txt
 ```
 
 交互命令：
@@ -57,11 +59,15 @@ put <key> <value>
 get <key>
 del <key>
 scan <start> <end|-> <limit>
+scan-local <start> <end|-> <limit>
+status
 help
 quit
 ```
 
-Scan 的 `-` 表示空结束 Key。`--help` 不要求 Endpoint；其余启动场景必须提供
+不带 `--commands` 时使用交互模式。批处理模式逐条等待异步命令完成，遇到失败立即
+停止并返回非零退出码。Scan 的 `-` 表示空结束 Key。`status` 查询第一个 Endpoint
+对应节点的角色和 Raft 状态。`--help` 不要求 Endpoint；其余启动场景必须提供
 `--endpoints`。
 
 ## 构建与测试
@@ -71,5 +77,6 @@ Scan 的 `-` 表示空结束 Key。`--help` 不要求 Endpoint；其余启动场
   以运行三个真实 KVServer 的端到端用例。
 - `tests/kv_client_test.cc` 覆盖配置、生命周期、Leader Hint、超时换节点、固定幂等
   序号、写串行化、读写重试、不确定写结果和停机回调。
-- Debug、ASan/UBSan、TSan 下均为 10/10 通过；TSan 每项连续重复 10 轮通过。
+- Debug、ASan/UBSan、TSan 下 KVClient + CLI 均为 12/12 通过；新增 F6.1 相关用例
+  在 TSan 下连续重复 10 轮通过。
 

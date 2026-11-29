@@ -544,6 +544,90 @@ TEST(KVClientTest, RetriesGetAndScanThroughDynamicLeaderHint) {
   EXPECT_GE(follower_scans, 1);
 }
 
+TEST(KVClientTest, ScanLocalSetsProtocolFlag) {
+  EventLoop loop;
+  RpcServer server(&loop, "local-scan", 0);
+  bool saw_linear_scan = false;
+  bool saw_local_scan = false;
+  ASSERT_TRUE(server.RegisterMethod(
+      kKvScanRpcMethod,
+      [&](const RpcFrame& frame, RpcReplyCallback done) {
+        proto::KvScanRequest request;
+        ASSERT_TRUE(request.ParseFromString(frame.payload));
+        if (request.local_read()) {
+          saw_local_scan = true;
+        } else {
+          saw_linear_scan = true;
+        }
+        proto::KvScanResponse response;
+        response.set_status(proto::STATUS_CODE_OK);
+        proto::KvEntry* entry = response.add_entries();
+        entry->set_key("key");
+        entry->set_value(request.local_read() ? "local" : "linear");
+        done(Status::OK(), &response);
+      }).ok());
+  ASSERT_TRUE(server.Start().ok());
+
+  std::unique_ptr<KVClient> client;
+  ASSERT_TRUE(KVClient::Create(
+      &loop, ClientOptions(server.Port()), &client).ok());
+  ASSERT_TRUE(client->Start().ok());
+
+  bool finished = false;
+  std::string failure;
+  const auto finish = [&] {
+    if (finished) {
+      return;
+    }
+    finished = true;
+    client->Stop();
+    server.Stop();
+    loop.Quit();
+  };
+
+  loop.RunAfter(80, [&] {
+    Status status = client->Scan(
+        "", "", 10,
+        [&](Status result, KVClientScanResult scan_result) {
+          if (!result.ok() || scan_result.entries.size() != 1 ||
+              scan_result.entries[0].second != "linear") {
+            failure = "linear scan mismatch: " + result.ToString();
+            finish();
+            return;
+          }
+          Status local_status = client->ScanLocal(
+              "", "", 10,
+              [&](Status local_result,
+                  KVClientScanResult local_scan) {
+                if (!local_result.ok() ||
+                    local_scan.entries.size() != 1 ||
+                    local_scan.entries[0].second != "local") {
+                  failure = "local scan mismatch: " +
+                            local_result.ToString();
+                }
+                finish();
+              });
+          if (!local_status.ok()) {
+            failure = local_status.ToString();
+            finish();
+          }
+        });
+    if (!status.ok()) {
+      failure = status.ToString();
+      finish();
+    }
+  });
+  loop.RunAfter(3000, [&] {
+    failure = "local scan test timed out";
+    finish();
+  });
+  loop.Loop();
+
+  EXPECT_TRUE(failure.empty()) << failure;
+  EXPECT_TRUE(saw_linear_scan);
+  EXPECT_TRUE(saw_local_scan);
+}
+
 TEST(KVClientTest, BlocksFurtherWritesAfterUnknownWriteOutcome) {
   EventLoop loop;
   RpcServer first(&loop, "unknown-first", 0);

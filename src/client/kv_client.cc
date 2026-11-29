@@ -230,6 +230,7 @@ struct KVClient::Impl
     std::string start_key;
     std::string end_key;
     uint32_t limit = 0;
+    bool local_read = false;
     uint64_t attempts = 0;
     bool completed = false;
     KVClientScanCallback callback;
@@ -816,6 +817,7 @@ struct KVClient::Impl
     request.set_start_key(operation->start_key);
     request.set_end_key(operation->end_key);
     request.set_limit(operation->limit);
+    request.set_local_read(operation->local_read);
     const std::weak_ptr<Impl> weak = weak_from_this();
     ClientForEndpointInLoop(NextInitialEndpointInLoop())->Call(
         kKvScanRpcMethod, request,
@@ -932,6 +934,7 @@ struct KVClient::Impl
     request.set_start_key(operation->start_key);
     request.set_end_key(operation->end_key);
     request.set_limit(operation->limit);
+    request.set_local_read(operation->local_read);
     const std::weak_ptr<Impl> weak = weak_from_this();
     ClientForEndpointInLoop(endpoint)->Call(
         kKvScanRpcMethod, request,
@@ -1150,6 +1153,39 @@ Status KVClient::Scan(
   operation->start_key = std::move(start_key);
   operation->end_key = std::move(end_key);
   operation->limit = limit;
+  operation->local_read = false;
+  operation->callback = std::move(callback);
+  const uint64_t token = impl_->AllocateOperationToken();
+
+  auto self = impl_;
+  impl_->loop->QueueInLoop(
+      [self, token, operation] {
+        self->BeginScanInLoop(token, operation);
+      });
+  return Status::OK();
+}
+
+Status KVClient::ScanLocal(
+    std::string start_key, std::string end_key, uint32_t limit,
+    KVClientScanCallback callback) {
+  if (callback == nullptr) {
+    return Status::InvalidArgument(
+        "kv client local scan callback is null");
+  }
+  if (limit == 0 || limit > kKvClientMaxScanLimit) {
+    return Status::InvalidArgument(
+        "kv client local scan limit is invalid");
+  }
+  Status status = impl_->CheckReadAvailable();
+  if (!status.ok()) {
+    return status;
+  }
+
+  auto operation = std::make_shared<Impl::ScanOperation>();
+  operation->start_key = std::move(start_key);
+  operation->end_key = std::move(end_key);
+  operation->limit = limit;
+  operation->local_read = true;
   operation->callback = std::move(callback);
   const uint64_t token = impl_->AllocateOperationToken();
 

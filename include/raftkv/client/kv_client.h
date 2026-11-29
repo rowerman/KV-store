@@ -79,6 +79,9 @@ class KVClient final {
              KVClientGetCallback callback);
   Status Scan(std::string start_key, std::string end_key,
               uint32_t limit, KVClientScanCallback callback);
+  // 仅扫描指定节点的本地 LSM，可能读到旧数据；用于集群诊断。
+  Status ScanLocal(std::string start_key, std::string end_key,
+                   uint32_t limit, KVClientScanCallback callback);
 
   // 自动生成且在整个客户端生命周期内保持不变。
   uint64_t ClientId() const;

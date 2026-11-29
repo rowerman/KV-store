@@ -1,5 +1,7 @@
 #include <charconv>
 #include <cstdint>
+#include <fstream>
+#include <functional>
 #include <iostream>
 #include <memory>
 #include <sstream>
@@ -10,12 +12,19 @@
 
 #include "raftkv/client/kv_client.h"
 #include "raftkv/net/event_loop.h"
+#include "raftkv/rpc/kv_methods.h"
+#include "raftkv/rpc/rpc_client.h"
+#include "rpc_kv.pb.h"
 
 namespace raftkv {
 namespace {
 
+using CommandCallback = std::function<void(Status status)>;
+
 struct CommandLineOptions {
   KVClientOptions client_options;
+  std::string commands_file;
+  bool has_commands_file = false;
   bool help = false;
 };
 
@@ -23,7 +32,8 @@ void PrintUsage(const char* program) {
   std::cerr
       << "usage: " << program
       << " --endpoints=<host:port,...>"
-      << " [--timeout-ms=<n>] [--max-retries=<n>]\n";
+      << " [--timeout-ms=<n>] [--max-retries=<n>]"
+      << " [--commands=<file>]\n";
 }
 
 bool StartsWith(const std::string& value, const char* prefix) {
@@ -131,6 +141,13 @@ Status ParseCommandLine(
         return Status::InvalidArgument(
             "invalid --max-retries");
       }
+    } else if (StartsWith(argument, "--commands=")) {
+      options->commands_file = argument.substr(11);
+      options->has_commands_file = true;
+      if (options->commands_file.empty()) {
+        return Status::InvalidArgument(
+            "--commands path is empty");
+      }
     } else {
       return Status::InvalidArgument(
           "unknown command line option: " + argument);
@@ -143,6 +160,30 @@ Status ParseCommandLine(
   }
   return ParseEndpointList(
       endpoints, &options->client_options.endpoints);
+}
+
+Status LoadCommands(
+    const std::string& path, std::vector<std::string>* commands) {
+  std::ifstream input(path);
+  if (!input) {
+    return Status::IOError(
+        "cannot open command file: " + path);
+  }
+
+  commands->clear();
+  std::string line;
+  while (std::getline(input, line)) {
+    const size_t begin = line.find_first_not_of(" \t");
+    if (begin == std::string::npos || line[begin] == '#') {
+      continue;
+    }
+    commands->push_back(line.substr(begin));
+  }
+  if (!input.eof()) {
+    return Status::IOError(
+        "failed while reading command file: " + path);
+  }
+  return Status::OK();
 }
 
 std::string TrimLeadingWhitespace(std::string value) {
@@ -161,74 +202,95 @@ void PrintStatus(const Status& status) {
   std::cout << status.ToString() << '\n';
 }
 
-void ExecutePut(
-    KVClient* client, std::istringstream* input) {
+void Complete(CommandCallback* callback, Status status) {
+  if (callback != nullptr && *callback != nullptr) {
+    CommandCallback current = std::move(*callback);
+    *callback = nullptr;
+    current(std::move(status));
+  }
+}
+
+Status ExecutePut(
+    KVClient* client, std::istringstream* input,
+    CommandCallback done) {
   std::string key;
   if (!(*input >> key)) {
     std::cout << "usage: put <key> <value>\n";
-    return;
+    return Status::InvalidArgument("put key is missing");
   }
   std::string value;
   std::getline(*input, value);
   value = TrimLeadingWhitespace(std::move(value));
   Status status = client->Put(
       std::move(key), std::move(value),
-      [](Status result) {
+      [done = std::move(done)](Status result) mutable {
         std::cout << (result.ok() ? "OK" : result.ToString())
                   << '\n';
+        Complete(&done, result);
       });
   if (!status.ok()) {
     PrintStatus(status);
   }
+  return status;
 }
 
-void ExecuteGet(
-    KVClient* client, std::istringstream* input) {
+Status ExecuteGet(
+    KVClient* client, std::istringstream* input,
+    CommandCallback done) {
   std::string key;
   if (!(*input >> key)) {
     std::cout << "usage: get <key>\n";
-    return;
+    return Status::InvalidArgument("get key is missing");
   }
   Status status = client->Get(
       std::move(key), true,
-      [](Status result, std::string value) {
-        if (!result.ok()) {
+      [done = std::move(done)](
+          Status result, std::string value) mutable {
+        if (result.ok()) {
+          std::cout << value << '\n';
+        } else {
           PrintStatus(result);
-          return;
         }
-        std::cout << value << '\n';
+        Complete(&done, result);
       });
   if (!status.ok()) {
     PrintStatus(status);
   }
+  return status;
 }
 
-void ExecuteDelete(
-    KVClient* client, std::istringstream* input) {
+Status ExecuteDelete(
+    KVClient* client, std::istringstream* input,
+    CommandCallback done) {
   std::string key;
   if (!(*input >> key)) {
     std::cout << "usage: del <key>\n";
-    return;
+    return Status::InvalidArgument("delete key is missing");
   }
   Status status = client->Delete(
       std::move(key),
-      [](Status result) {
+      [done = std::move(done)](Status result) mutable {
         std::cout << (result.ok() ? "OK" : result.ToString())
                   << '\n';
+        Complete(&done, result);
       });
   if (!status.ok()) {
     PrintStatus(status);
   }
+  return status;
 }
 
-void ExecuteScan(
-    KVClient* client, std::istringstream* input) {
+Status ExecuteScan(
+    KVClient* client, std::istringstream* input, bool local,
+    CommandCallback done) {
   std::string start;
   std::string end;
   std::string limit_text;
   if (!(*input >> start >> end >> limit_text)) {
-    std::cout << "usage: scan <start> <end|-> <limit>\n";
-    return;
+    std::cout << "usage: "
+              << (local ? "scan-local" : "scan")
+              << " <start> <end|-> <limit>\n";
+    return Status::InvalidArgument("scan arguments are missing");
   }
   uint32_t limit = 0;
   Status status = ParseInteger(limit_text, &limit);
@@ -236,37 +298,152 @@ void ExecuteScan(
       limit > kKvClientMaxScanLimit) {
     std::cout << "scan limit must be in [1, "
               << kKvClientMaxScanLimit << "]\n";
-    return;
+    return Status::InvalidArgument("scan limit is invalid");
   }
   if (end == "-") {
     end.clear();
   }
 
-  status = client->Scan(
-      std::move(start), std::move(end), limit,
-      [](Status result, KVClientScanResult scan_result) {
-        if (!result.ok()) {
+  auto on_scan =
+      [done = std::move(done)](
+          Status result, KVClientScanResult scan_result) mutable {
+        if (result.ok()) {
+          for (const auto& entry : scan_result.entries) {
+            std::cout << entry.first << '\t' << entry.second << '\n';
+          }
+          std::cout << "has_more="
+                    << (scan_result.has_more ? "true" : "false")
+                    << '\n';
+        } else {
           PrintStatus(result);
-          return;
         }
-        for (const auto& entry : scan_result.entries) {
-          std::cout << entry.first << '\t' << entry.second << '\n';
-        }
-        std::cout << "has_more="
-                  << (scan_result.has_more ? "true" : "false")
-                  << '\n';
-      });
+        Complete(&done, result);
+      };
+  if (local) {
+    status = client->ScanLocal(
+        std::move(start), std::move(end), limit, std::move(on_scan));
+  } else {
+    status = client->Scan(
+        std::move(start), std::move(end), limit, std::move(on_scan));
+  }
   if (!status.ok()) {
     PrintStatus(status);
   }
+  return status;
 }
 
-void ExecuteCommand(KVClient* client, const std::string& line) {
+const char* RoleName(proto::KvNodeRole role) {
+  switch (role) {
+    case proto::KV_NODE_ROLE_FOLLOWER:
+      return "follower";
+    case proto::KV_NODE_ROLE_PRE_CANDIDATE:
+      return "pre-candidate";
+    case proto::KV_NODE_ROLE_CANDIDATE:
+      return "candidate";
+    case proto::KV_NODE_ROLE_LEADER:
+      return "leader";
+    default:
+      return "unknown";
+  }
+}
+
+Status ExecuteStatus(
+    EventLoop* loop, RpcClient* status_client,
+    CommandCallback done) {
+  struct State {
+    int connection_attempts = 0;
+    int request_attempts = 0;
+    std::function<void()> retry;
+  };
+  auto state = std::make_shared<State>();
+  auto callback = std::make_shared<CommandCallback>(std::move(done));
+
+  state->retry = [loop, status_client, state, callback] {
+    if (!status_client->Connected()) {
+      if (++state->connection_attempts > 80) {
+        CommandCallback current = std::move(*callback);
+        *callback = nullptr;
+        if (current != nullptr) {
+          current(Status::Timeout(
+              "status endpoint is not connected"));
+        }
+        state->retry = nullptr;
+        return;
+      }
+      loop->RunAfter(25, state->retry);
+      return;
+    }
+
+    ++state->request_attempts;
+    proto::KvStatusRequest request;
+    status_client->Call(
+        kKvStatusRpcMethod, request,
+        [loop, state, callback](Status status, const RpcFrame& frame) {
+          if (!status.ok()) {
+            if (state->request_attempts < 3) {
+              loop->RunAfter(25, state->retry);
+              return;
+            }
+            PrintStatus(status);
+            CommandCallback current = std::move(*callback);
+            *callback = nullptr;
+            if (current != nullptr) {
+              current(std::move(status));
+            }
+            state->retry = nullptr;
+            return;
+          }
+
+          proto::KvStatusResponse response;
+          if (frame.msg_type !=
+                  static_cast<uint8_t>(
+                      RpcMessageType::kResponse) ||
+              frame.method_id != kKvStatusRpcMethod ||
+              !response.ParseFromString(frame.payload) ||
+              response.status() != proto::STATUS_CODE_OK) {
+            Status error = Status::Corruption(
+                "invalid status response");
+            PrintStatus(error);
+            CommandCallback current = std::move(*callback);
+            *callback = nullptr;
+            if (current != nullptr) {
+              current(std::move(error));
+            }
+            state->retry = nullptr;
+            return;
+          }
+
+          std::cout << "node_id=" << response.node_id()
+                    << " role=" << RoleName(response.role())
+                    << " leader_id=" << response.leader_id()
+                    << " term=" << response.current_term()
+                    << " commit=" << response.commit_index()
+                    << " applied=" << response.last_applied()
+                    << " running="
+                    << (response.running() ? "true" : "false")
+                    << '\n';
+          CommandCallback current = std::move(*callback);
+          *callback = nullptr;
+          if (current != nullptr) {
+            current(Status::OK());
+          }
+          state->retry = nullptr;
+        },
+        500);
+  };
+  state->retry();
+  return Status::OK();
+}
+
+Status ExecuteCommand(
+    EventLoop* loop, KVClient* client, RpcClient* status_client,
+    const std::string& line, CommandCallback done) {
   std::istringstream input(line);
   std::string command;
   input >> command;
   if (command.empty()) {
-    return;
+    Complete(&done, Status::OK());
+    return Status::OK();
   }
   if (command == "help") {
     std::cout
@@ -275,26 +452,86 @@ void ExecuteCommand(KVClient* client, const std::string& line) {
         << "  get <key>\n"
         << "  del <key>\n"
         << "  scan <start> <end|-> <limit>\n"
+        << "  scan-local <start> <end|-> <limit>\n"
+        << "  status\n"
         << "  quit\n";
-    return;
+    Complete(&done, Status::OK());
+    return Status::OK();
   }
   if (command == "put") {
-    ExecutePut(client, &input);
-    return;
+    return ExecutePut(client, &input, std::move(done));
   }
   if (command == "get") {
-    ExecuteGet(client, &input);
-    return;
+    return ExecuteGet(client, &input, std::move(done));
   }
   if (command == "del" || command == "delete") {
-    ExecuteDelete(client, &input);
-    return;
+    return ExecuteDelete(client, &input, std::move(done));
   }
   if (command == "scan") {
-    ExecuteScan(client, &input);
-    return;
+    return ExecuteScan(client, &input, false, std::move(done));
   }
+  if (command == "scan-local") {
+    return ExecuteScan(client, &input, true, std::move(done));
+  }
+  if (command == "status") {
+    return ExecuteStatus(loop, status_client, std::move(done));
+  }
+
   std::cout << "unknown command: " << command << '\n';
+  Complete(
+      &done, Status::InvalidArgument("unknown command: " + command));
+  return Status::OK();
+}
+
+int RunBatch(
+    EventLoop* loop, KVClient* client, RpcClient* status_client,
+    const std::vector<std::string>& commands) {
+  size_t index = 0;
+  int exit_code = 0;
+  bool finished = false;
+  std::function<void()> run_next;
+
+  const auto finish = [&](int code) {
+    if (finished) {
+      return;
+    }
+    finished = true;
+    exit_code = code;
+    client->Stop();
+    status_client->Disconnect();
+    loop->Quit();
+  };
+
+  run_next = [&] {
+    if (finished) {
+      return;
+    }
+    while (index < commands.size()) {
+      const std::string& line = commands[index++];
+      if (IsQuitCommand(line)) {
+        finish(0);
+        return;
+      }
+      Status accepted = ExecuteCommand(
+          loop, client, status_client, line,
+          [&](Status result) {
+            if (!result.ok()) {
+              finish(1);
+              return;
+            }
+            loop->QueueInLoop(run_next);
+          });
+      if (!accepted.ok()) {
+        finish(1);
+      }
+      return;
+    }
+    finish(0);
+  };
+
+  run_next();
+  loop->Loop();
+  return exit_code;
 }
 
 }  // namespace
@@ -315,6 +552,18 @@ int main(int argc, char** argv) {
     return 0;
   }
 
+  std::vector<std::string> batch_commands;
+  if (command_line.has_commands_file) {
+    status = LoadCommands(
+        command_line.commands_file, &batch_commands);
+    if (!status.ok()) {
+      std::cerr << status.ToString() << '\n';
+      return 1;
+    }
+  }
+
+  const KVClientEndpoint status_endpoint =
+      command_line.client_options.endpoints.front();
   EventLoop loop;
   std::unique_ptr<KVClient> client;
   status = KVClient::Create(
@@ -329,7 +578,17 @@ int main(int argc, char** argv) {
     return 1;
   }
 
-  std::thread input_thread([&loop, &client] {
+  auto status_client = std::make_unique<RpcClient>(
+      &loop, "kv-cli-status", status_endpoint.host,
+      status_endpoint.port);
+  status_client->Connect();
+
+  if (command_line.has_commands_file) {
+    return RunBatch(
+        &loop, client.get(), status_client.get(), batch_commands);
+  }
+
+  std::thread input_thread([&loop, &client, &status_client] {
     std::string line;
     while (true) {
       std::cout << "raftkv> " << std::flush;
@@ -338,20 +597,25 @@ int main(int argc, char** argv) {
       }
       const bool quit = IsQuitCommand(line);
       loop.QueueInLoop(
-          [&loop, &client, line = std::move(line), quit]() mutable {
+          [&loop, &client, &status_client,
+           line = std::move(line), quit]() mutable {
             if (quit) {
               client->Stop();
+              status_client->Disconnect();
               loop.Quit();
               return;
             }
-            ExecuteCommand(client.get(), line);
+            ExecuteCommand(
+                &loop, client.get(), status_client.get(), line,
+                [](Status) {});
           });
       if (quit) {
         return;
       }
     }
-    loop.QueueInLoop([&loop, &client] {
+    loop.QueueInLoop([&loop, &client, &status_client] {
       client->Stop();
+      status_client->Disconnect();
       loop.Quit();
     });
   });
