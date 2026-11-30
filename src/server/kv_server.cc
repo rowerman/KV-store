@@ -1,6 +1,7 @@
 #include "raftkv/server/kv_server.h"
 
 #include <arpa/inet.h>
+#include <algorithm>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -99,6 +100,18 @@ Status ValidateOptions(
       return status;
     }
   }
+  if (!options.initial_voters.empty()) {
+    std::unordered_set<uint32_t> known_nodes = peer_ids;
+    known_nodes.insert(options.local_node.node_id);
+    std::unordered_set<uint32_t> voters;
+    for (uint32_t voter : options.initial_voters) {
+      if (voter == 0 || known_nodes.count(voter) == 0 ||
+          !voters.insert(voter).second) {
+        return Status::InvalidArgument(
+            "kv server initial voter is invalid");
+      }
+    }
+  }
   return Status::OK();
 }
 
@@ -107,8 +120,23 @@ RaftNodeOptions BuildRaftOptions(
   RaftNodeOptions raft_options = options.raft_options;
   raft_options.node_id = options.local_node.node_id;
   raft_options.peers.clear();
-  for (const RaftPeerAddress& peer : options.peers) {
-    raft_options.peers.push_back(peer.node_id);
+  if (options.initial_voters.empty()) {
+    for (const RaftPeerAddress& peer : options.peers) {
+      raft_options.peers.push_back(peer.node_id);
+    }
+    raft_options.initially_voting = true;
+  } else {
+    for (uint32_t voter : options.initial_voters) {
+      if (voter != options.local_node.node_id) {
+        raft_options.peers.push_back(voter);
+      }
+    }
+    raft_options.initially_voting =
+        std::find(
+            options.initial_voters.begin(),
+            options.initial_voters.end(),
+            options.local_node.node_id) !=
+        options.initial_voters.end();
   }
   return raft_options;
 }
@@ -213,11 +241,23 @@ struct KVServer::Impl
     if (!status.ok()) {
       return status;
     }
-    return rpc_server->RegisterMethod(
+    status = rpc_server->RegisterMethod(
         kKvStatusRpcMethod,
         [weak](const RpcFrame& frame, RpcReplyCallback done) {
           if (auto impl = weak.lock()) {
             impl->HandleStatus(frame, std::move(done));
+          } else {
+            done(Status::Timeout("kv server is stopped"), nullptr);
+          }
+        });
+    if (!status.ok()) {
+      return status;
+    }
+    return rpc_server->RegisterMethod(
+        kKvAdminRpcMethod,
+        [weak](const RpcFrame& frame, RpcReplyCallback done) {
+          if (auto impl = weak.lock()) {
+            impl->HandleAdmin(frame, std::move(done));
           } else {
             done(Status::Timeout("kv server is stopped"), nullptr);
           }
@@ -640,6 +680,9 @@ struct KVServer::Impl
     response.set_commit_index(status.commit_index);
     response.set_last_applied(status.last_applied);
     response.set_running(status.running);
+    for (uint32_t voter : status.voters) {
+      response.add_voters(voter);
+    }
     switch (status.role) {
       case Role::kFollower:
         response.set_role(proto::KV_NODE_ROLE_FOLLOWER);
@@ -655,6 +698,94 @@ struct KVServer::Impl
         break;
     }
     done(Status::OK(), &response);
+  }
+
+  void HandleAdmin(
+      const RpcFrame& frame, RpcReplyCallback done) {
+    proto::KvAdminRequest request;
+    if (!request.ParseFromString(frame.payload)) {
+      done(Status::InvalidArgument(
+               "invalid kv admin request"),
+           nullptr);
+      return;
+    }
+
+    const std::weak_ptr<Impl> weak = weak_from_this();
+    auto complete =
+        [weak, done = std::move(done)](Status result) mutable {
+          const auto impl = weak.lock();
+          proto::KvAdminResponse response;
+          response.set_status(ToProtoStatusCode(result.code()));
+          if (!result.ok()) {
+            response.set_message(result.ToString());
+            if (impl != nullptr &&
+                result.code() == Code::kNotLeader) {
+              response.set_leader_hint(
+                  impl->LeaderHint(result));
+            }
+          }
+          if (done != nullptr) {
+            done(Status::OK(), &response);
+          }
+        };
+
+    Status status_result = Status::OK();
+    if (request.type() ==
+        proto::KV_ADMIN_COMMAND_TYPE_CAMPAIGN) {
+      if (request.node_id() != local_node.node_id) {
+        complete(Status::InvalidArgument(
+            "campaign command targets another node"));
+        return;
+      }
+      auto on_campaign = complete;
+      status_result = raft_node->Campaign(
+          std::move(on_campaign));
+    } else if (request.type() ==
+        proto::KV_ADMIN_COMMAND_TYPE_STEP_DOWN) {
+      const RaftNodeStatus status = raft_node->GetStatus();
+      if (status.role != Role::kLeader) {
+        complete(Status::NotLeader(
+            "kv admin requires the leader"));
+        return;
+      }
+      auto on_step_down = complete;
+      status_result = raft_node->StepDown(
+          std::move(on_step_down));
+    } else if (
+        request.type() ==
+            proto::KV_ADMIN_COMMAND_TYPE_ADD_VOTER ||
+        request.type() ==
+            proto::KV_ADMIN_COMMAND_TYPE_REMOVE_VOTER) {
+      const RaftNodeStatus status = raft_node->GetStatus();
+      if (status.role != Role::kLeader) {
+        complete(Status::NotLeader(
+            "kv admin requires the leader"));
+        return;
+      }
+      if (request.node_id() == 0) {
+        complete(Status::InvalidArgument(
+            "kv admin node id is zero"));
+        return;
+      }
+      proto::ConfChange change;
+      change.set_node_id(request.node_id());
+      change.set_type(
+          request.type() ==
+                  proto::KV_ADMIN_COMMAND_TYPE_ADD_VOTER
+              ? proto::CONF_CHANGE_ADD_NODE
+              : proto::CONF_CHANGE_REMOVE_NODE);
+      auto on_conf_change = complete;
+      status_result = raft_node->PostEvent(
+          ProposeConfChangeEvent{
+              std::move(change), std::move(on_conf_change)});
+    } else {
+      complete(Status::InvalidArgument(
+          "unsupported kv admin command"));
+      return;
+    }
+    if (!status_result.ok()) {
+      complete(status_result);
+    }
   }
 
   EventLoop* const loop;

@@ -613,6 +613,27 @@ ctest --test-dir build-tsan --output-on-failure
   - Debug 的 Raft 与快照测试 60/60、Release 的 Benchmark/Raft/Snapshot
     69/69 通过；ASan/UBSan 25/25；TSan 25/25。
 
+#### [x] F6.3.8 RaftPD 真实联调管理接口
+
+- **目标**：为 RaftPD 提供最小的 Store/Region 状态观测和成员管理能力，不改变用户
+  KV 数据协议。
+- **文件位置**：`proto/rpc_kv.proto`、`include/raftkv/raft/raft_node.h`、
+  `src/raft/raft_node.cc`、`include/raftkv/server/kv_server.h`、
+  `src/server/kv_server.cc`、`src/server/main.cc`
+- **接口补充**：
+  - `KvStatusResponse` 增加当前 Voter 列表。
+  - `raftkv_server --voters` 支持从全部已知地址中选择初始 Voter；其余节点作为
+    后续 ConfChange 的备用节点。
+  - 新增 `KvAdmin` RPC，支持添加 Voter、移除 Voter、Leader 下台和目标 Voter 立即
+    参选。
+  - 主动下台后原 Leader 暂时抑制自选举，目标节点立即发起 PreVote，确保 RaftPD
+    的 Leader 迁移 Operator 可以完成。
+- **验证结果**：
+  - `KVServerTest` 3/3、`RaftConfChangeTest` 9/9 在 Debug、Release、
+    ASan/UBSan、TSan 下通过。
+  - RaftPD `cluster_up.sh` 使用真实 3 节点 RaftPD + 4 节点 RaftKV 完成自动注册、
+    Leader 调整、故障 Store 替换和修复后的 KV Put/Get。
+
 ---
 
 ## 开发节奏与避坑速查表

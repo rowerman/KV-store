@@ -128,6 +128,20 @@ struct ProposeConfChangeEvent {
   ConfChangeCallback done;
 };
 
+using StepDownCallback = std::function<void(Status)>;
+
+struct StepDownEvent {
+  // 当前 Leader 主动下台，由剩余节点重新选举。
+  StepDownCallback done;
+};
+
+using CampaignCallback = std::function<void(Status)>;
+
+struct CampaignEvent {
+  // 指定 Voter 立即发起一轮选举。
+  CampaignCallback done;
+};
+
 using ReadIndexCallback = std::function<void(Status)>;
 
 // 写入当前 term 的 No-Op 屏障，提交并 Apply 后完成读取。
@@ -154,6 +168,8 @@ using RaftEvent = std::variant<
     InstallSnapshotResponseEvent,
     ProposeEvent,
     ProposeConfChangeEvent,
+    StepDownEvent,
+    CampaignEvent,
     ReadIndexEvent,
     RaftLogReadEvent,
     StopEvent>;
@@ -187,6 +203,12 @@ class RaftNode final {
 
   // 可从任意线程投递，Actor 按 FIFO 处理。
   Status PostEvent(RaftEvent event);
+
+  // 当前 Leader 主动下台；非 Leader 返回 NotLeader。
+  Status StepDown(StepDownCallback done);
+
+  // 当前 Voter 立即发起 PreVote。
+  Status Campaign(CampaignCallback done);
 
   RaftNodeStatus GetStatus() const;
 

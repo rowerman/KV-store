@@ -11,6 +11,7 @@ inline constexpr uint32_t kKvDeleteRpcMethod = 202;
 inline constexpr uint32_t kKvGetRpcMethod = 203;
 inline constexpr uint32_t kKvScanRpcMethod = 204;
 inline constexpr uint32_t kKvStatusRpcMethod = 205;
+inline constexpr uint32_t kKvAdminRpcMethod = 206;
 
 }  // namespace raftkv
 

@@ -787,5 +787,40 @@ TEST(RaftConfChangeOptionsTest, RejectsNonVotingNodeWithoutPeers) {
   EXPECT_EQ(status.code(), Code::kInvalidArgument);
 }
 
+TEST(RaftConfChangeTest, LeaderStepDownAndTargetCampaignTransfersLeadership) {
+  Cluster cluster(ClusterOptions{});
+  const uint32_t old_leader = cluster.WaitStableLeader();
+  const uint32_t target = old_leader == 1 ? 2 : 1;
+  auto step_down = std::make_shared<Completion>();
+  ASSERT_TRUE(
+      cluster.Node(old_leader)
+          ->StepDown([step_down](Status status) {
+            step_down->Set(std::move(status));
+          })
+          .ok());
+  ASSERT_TRUE(cluster.DriveUntil(
+      [&]() { return step_down->completed(); }));
+  ASSERT_TRUE(step_down->status()->ok())
+      << step_down->status()->ToString();
+
+  auto campaign = std::make_shared<Completion>();
+  ASSERT_TRUE(
+      cluster.Node(target)
+          ->Campaign([campaign](Status status) {
+            campaign->Set(std::move(status));
+          })
+          .ok());
+  ASSERT_TRUE(cluster.DriveUntil(
+      [&]() { return campaign->completed(); }));
+  ASSERT_TRUE(campaign->status()->ok())
+      << campaign->status()->ToString();
+
+  const uint32_t new_leader = cluster.WaitStableLeader();
+  EXPECT_EQ(new_leader, target);
+  EXPECT_EQ(
+      cluster.Node(old_leader)->GetStatus().role,
+      Role::kFollower);
+}
+
 }  // namespace
 }  // namespace raftkv

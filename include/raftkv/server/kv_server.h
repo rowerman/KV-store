@@ -18,7 +18,10 @@ class EventLoop;
 // 完整服务的节点地址；Port 同时也是本地 RPC 监听端口。
 struct KVServerOptions {
   RaftPeerAddress local_node;
+  // 已知节点的完整地址列表，默认成员为初始 Voter。
   std::vector<RaftPeerAddress> peers;
+  // 非空时只把这些节点 ID 作为初始 Voter。
+  std::vector<uint32_t> initial_voters;
   std::string listen_ip = "0.0.0.0";
   std::string data_directory;
   int rpc_io_threads = 0;

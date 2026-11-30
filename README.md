@@ -104,7 +104,8 @@ RPC 地址，`--listen-ip` 是本地监听地址。
 | :--- | :--- |
 | `--id` | 当前节点的非零 ID |
 | `--addr` | 当前节点的数字 IPv4 地址和端口 |
-| `--peers` | 集群成员列表，格式为 `id@host:port,...` |
+| `--peers` | 已知节点地址列表，格式为 `id@host:port,...` |
+| `--voters` | 初始 Voter ID 列表，格式为 `id,id,...`；省略时全部节点为 Voter |
 | `--data-dir` | 当前节点独立的数据目录 |
 | `--listen-ip` | 本地监听 IP，默认 `0.0.0.0` |
 | `--rpc-io-threads` | 客户端 RPC IO 线程数，`0` 表示使用默认值 |
@@ -112,6 +113,9 @@ RPC 地址，`--listen-ip` 是本地监听地址。
 
 运行中按 `Ctrl+C` 或发送 `SIGTERM` 会触发优雅退出。重启节点时应继续使用原数据目录；
 不要同时让两个节点进程使用同一个数据目录或监听端口。
+
+`KvStatus` 会返回当前 Voter 列表。内部控制面可通过 `KvAdmin` RPC 请求加入 Voter、
+移除 Voter 或让 Leader 下台；这些接口供 RaftPD 联调使用，不属于用户 KV 数据协议。
 
 ## 使用 CLI
 

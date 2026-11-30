@@ -98,6 +98,27 @@ message KvStatusResponse {
   uint64 last_applied = 7;
   bool running = 8;
   string message = 9;
+  repeated uint32 voters = 10;
+}
+
+// 控制面为联调下发的节点管理操作。
+enum KvAdminCommandType {
+  KV_ADMIN_COMMAND_TYPE_UNSPECIFIED = 0;
+  KV_ADMIN_COMMAND_TYPE_ADD_VOTER = 1;
+  KV_ADMIN_COMMAND_TYPE_REMOVE_VOTER = 2;
+  KV_ADMIN_COMMAND_TYPE_STEP_DOWN = 3;
+  KV_ADMIN_COMMAND_TYPE_CAMPAIGN = 4;
+}
+
+message KvAdminRequest {
+  KvAdminCommandType type = 1;
+  uint32 node_id = 2;
+}
+
+message KvAdminResponse {
+  StatusCode status = 1;
+  string message = 2;
+  string leader_hint = 3;
 }
 
 // Put 响应。

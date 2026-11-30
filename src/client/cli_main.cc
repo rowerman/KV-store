@@ -421,7 +421,15 @@ Status ExecuteStatus(
                     << " applied=" << response.last_applied()
                     << " running="
                     << (response.running() ? "true" : "false")
-                    << '\n';
+                    << " voters=";
+          for (int index = 0; index < response.voters_size();
+               ++index) {
+            if (index != 0) {
+              std::cout << ',';
+            }
+            std::cout << response.voters(index);
+          }
+          std::cout << '\n';
           CommandCallback current = std::move(*callback);
           *callback = nullptr;
           if (current != nullptr) {

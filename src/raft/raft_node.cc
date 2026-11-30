@@ -678,6 +678,8 @@ struct RaftNode::Impl {
   bool GroupCommitDeadlineReached(Clock::time_point now) const;
   Status HandleProposeConfChange(
       const ProposeConfChangeEvent& event);
+  Status HandleStepDown(const StepDownEvent& event);
+  Status HandleCampaign(const CampaignEvent& event);
   Status AdvanceLeaderCommit();
   void ResetReplicationProgress();
   void FailPendingProposals(const Status& status);
@@ -799,6 +801,8 @@ struct RaftNode::Impl {
 
   // 以下核心字段只在 Actor 线程访问。
   Role role = Role::kFollower;
+  // 主动下台后先等待其他节点完成选举。
+  bool suppress_self_election = false;
   uint64_t current_term = 0;
   std::optional<uint32_t> voted_for;
   uint32_t leader_id = 0;
@@ -2518,6 +2522,10 @@ Status RaftNode::Impl::OnTick(Clock::time_point now) {
   if (!IsSelfVoter()) {
     return Status::OK();
   }
+  if (suppress_self_election) {
+    ResetElectionDeadline(now);
+    return Status::OK();
+  }
   if (!ElectionDeadlineReached(now)) {
     return Status::OK();
   }
@@ -2596,6 +2604,76 @@ Status RaftNode::Impl::BecomeLeader(Clock::time_point now) {
     return status;
   }
   return BroadcastHeartbeat();
+}
+
+Status RaftNode::Impl::HandleStepDown(
+    const StepDownEvent& event) {
+  if (role != Role::kLeader) {
+    const Status status =
+        Status::NotLeader("raft node is not leader");
+    if (event.done != nullptr) {
+      event.done(status);
+    }
+    return Status::OK();
+  }
+  if (current_term == std::numeric_limits<uint64_t>::max()) {
+    const Status status =
+        Status::Corruption("raft term is exhausted");
+    if (event.done != nullptr) {
+      event.done(status);
+    }
+    return status;
+  }
+
+  // 提升任期并清空投票，让剩余节点在下一次选举中重新选择 Leader。
+  Status status =
+      PersistHardState(current_term + 1, std::nullopt);
+  if (!status.ok()) {
+    if (event.done != nullptr) {
+      event.done(status);
+    }
+    return status;
+  }
+  role = Role::kFollower;
+  leader_id = 0;
+  suppress_self_election = true;
+  ClearElectionVotes();
+  replication_.clear();
+  FailPendingProposals(
+      Status::NotLeader("raft leader stepped down"));
+  FailPendingConfChange(
+      Status::NotLeader("raft leader stepped down"));
+  FailPendingReads(
+      Status::NotLeader("raft leader stepped down"));
+  ResetElectionDeadline(Clock::now());
+  PublishStatus();
+  if (event.done != nullptr) {
+    event.done(Status::OK());
+  }
+  return Status::OK();
+}
+
+Status RaftNode::Impl::HandleCampaign(
+    const CampaignEvent& event) {
+  if (role == Role::kLeader) {
+    if (event.done != nullptr) {
+      event.done(Status::OK());
+    }
+    return Status::OK();
+  }
+  if (!IsSelfVoter()) {
+    const Status status =
+        Status::InvalidArgument("raft node is not a voter");
+    if (event.done != nullptr) {
+      event.done(status);
+    }
+    return Status::OK();
+  }
+  const Status status = StartPreVote(Clock::now());
+  if (event.done != nullptr) {
+    event.done(status);
+  }
+  return status;
 }
 
 Status RaftNode::Impl::ObserveHigherTerm(
@@ -3155,6 +3233,7 @@ Status RaftNode::Impl::OnAppendEntriesRequest(
 
   role = Role::kFollower;
   leader_id = event.request.leader_id();
+  suppress_self_election = false;
   ClearElectionVotes();
   ResetElectionDeadline(now);
   PublishStatus();
@@ -3266,6 +3345,7 @@ Status RaftNode::Impl::OnInstallSnapshotRequest(
 
   role = Role::kFollower;
   leader_id = event.request.leader_id();
+  suppress_self_election = false;
   ClearElectionVotes();
   ResetElectionDeadline(now);
   PublishStatus();
@@ -3740,6 +3820,14 @@ Status RaftNode::Impl::Step(const RaftEvent& event) {
           std::get_if<ProposeConfChangeEvent>(&event)) {
     return HandleProposeConfChange(*proposal);
   }
+  if (const auto* step_down =
+          std::get_if<StepDownEvent>(&event)) {
+    return HandleStepDown(*step_down);
+  }
+  if (const auto* campaign =
+          std::get_if<CampaignEvent>(&event)) {
+    return HandleCampaign(*campaign);
+  }
   if (const auto* read = std::get_if<ReadIndexEvent>(&event)) {
     return HandleReadIndex(*read);
   }
@@ -3987,6 +4075,14 @@ Status RaftNode::Stop() {
 
 Status RaftNode::PostEvent(RaftEvent event) {
   return impl_->PostEvent(std::move(event));
+}
+
+Status RaftNode::StepDown(StepDownCallback done) {
+  return impl_->PostEvent(StepDownEvent{std::move(done)});
+}
+
+Status RaftNode::Campaign(CampaignCallback done) {
+  return impl_->PostEvent(CampaignEvent{std::move(done)});
 }
 
 RaftNodeStatus RaftNode::GetStatus() const {

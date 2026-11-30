@@ -22,6 +22,7 @@ struct CommandLineOptions {
   uint32_t node_id = 0;
   RaftPeerAddress local_node;
   std::vector<RaftPeerAddress> peers;
+  std::vector<uint32_t> initial_voters;
   std::string listen_ip = "0.0.0.0";
   std::string data_directory;
   int rpc_io_threads = 0;
@@ -33,6 +34,7 @@ void PrintUsage(const char* program) {
       << "usage: " << program
       << " --id=<id> --addr=<host:port>"
       << " --peers=<id@host:port,...> --data-dir=<path>"
+      << " [--voters=<id,...>]"
       << " [--listen-ip=<ip>] [--rpc-io-threads=<n>]"
       << " [--config=<path>]\n";
 }
@@ -139,11 +141,45 @@ Status ParsePeerList(
   return Status::OK();
 }
 
+Status ParseVoterList(
+    const std::string& value,
+    std::vector<uint32_t>* voters) {
+  voters->clear();
+  if (value.empty()) {
+    return Status::InvalidArgument("voter list is empty");
+  }
+  size_t begin = 0;
+  while (begin <= value.size()) {
+    const size_t end = value.find(',', begin);
+    uint32_t voter = 0;
+    Status status = ParseUint32(
+        value.substr(
+            begin, end == std::string::npos
+                       ? std::string::npos
+                       : end - begin),
+        &voter);
+    if (!status.ok() || voter == 0) {
+      return Status::InvalidArgument("invalid voter id");
+    }
+    voters->push_back(voter);
+    if (end == std::string::npos) {
+      break;
+    }
+    begin = end + 1;
+    if (begin == value.size()) {
+      return Status::InvalidArgument(
+          "voter list has an empty entry");
+    }
+  }
+  return Status::OK();
+}
+
 Status ParseCommandLine(
     int argc, char** argv, CommandLineOptions* options,
     bool* help_requested) {
   std::string addr;
   std::string peers_text;
+  std::string voters_text;
   bool has_id = false;
   bool has_addr = false;
   bool has_peers = false;
@@ -169,6 +205,8 @@ Status ParseCommandLine(
     } else if (StartsWith(argument, "--peers=")) {
       peers_text = argument.substr(8);
       has_peers = true;
+    } else if (StartsWith(argument, "--voters=")) {
+      voters_text = argument.substr(9);
     } else if (StartsWith(argument, "--data-dir=")) {
       options->data_directory = argument.substr(11);
       has_data = true;
@@ -216,6 +254,13 @@ Status ParseCommandLine(
     return Status::InvalidArgument(
         "--id is not present in --peers");
   }
+  if (!voters_text.empty()) {
+    Status voter_status =
+        ParseVoterList(voters_text, &options->initial_voters);
+    if (!voter_status.ok()) {
+      return voter_status;
+    }
+  }
 
   options->local_node.node_id = options->node_id;
   status = ParseAddress(
@@ -257,6 +302,8 @@ int main(int argc, char** argv) {
   KVServerOptions options;
   options.local_node = command_line.local_node;
   options.peers = std::move(command_line.peers);
+  options.initial_voters =
+      std::move(command_line.initial_voters);
   options.listen_ip = command_line.listen_ip;
   options.data_directory = command_line.data_directory;
   options.rpc_io_threads = command_line.rpc_io_threads;

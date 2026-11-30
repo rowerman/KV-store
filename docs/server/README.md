@@ -108,11 +108,15 @@ Leader 路由提示、幂等去重及节点生命周期管理。
 
 - 可执行目标为 `raftkv_server`，静态库目标为 `raftkv_server_lib`。
 - 必填参数：`--id`、`--addr`、`--peers`、`--data-dir`。
-- 可选参数：`--listen-ip`、`--rpc-io-threads`、`--help`。
+- 可选参数：`--voters`、`--listen-ip`、`--rpc-io-threads`、`--help`。
 - `--config` 加载完整运行配置档；配置档必须包含全部 Raft、RaftLog、LSM、TCP 和
   Group Commit 参数，缺项、重复或未知项都会拒绝。
 - `--peers` 必须包含本节点；命令行中本地 ID 对应的 Host/Port 可由 `--addr` 覆盖，
   其余节点作为远程 Raft Peers。
+- `--voters` 从已知节点中选择初始 Voter；未列出的节点仍可由传输层连接，并在
+  后续 ConfChange 中加入。省略时保持原有行为，全部已知节点作为 Voter。
+- `KvStatus` 返回当前 Voter。`KvAdmin` 提供加入 Voter、移除 Voter、Leader 下台和
+  目标 Voter 立即参选操作，供 RaftPD Agent 驱动联调调度。
 - 进程在创建 Raft/LSM 线程前阻塞 SIGINT/SIGTERM。独立线程通过 sigwait 接收信号并
   Quit EventLoop，随后先停 Raft、再停 RPC 服务并恢复信号掩码。
 - 修改启动顺序时，必须保持 EventLoop、RpcServer、RaftNode 和 LSMTree 的生命周期

@@ -164,6 +164,19 @@ TEST(KVServerTest, ValidatesOptionsAndLifecycle) {
       Code::kInvalidArgument);
 
   options = SingleNodeOptions(directory);
+  options.initial_voters = {1, 9};
+  EXPECT_EQ(
+      KVServer::Create(&loop, options, &server).code(),
+      Code::kInvalidArgument);
+
+  options.initial_voters = {1, 1};
+  options.peers = {{2, "127.0.0.1", 8002}};
+  options.local_node.port = 8001;
+  EXPECT_EQ(
+      KVServer::Create(&loop, options, &server).code(),
+      Code::kInvalidArgument);
+
+  options = SingleNodeOptions(directory);
   ASSERT_TRUE(
       KVServer::Create(&loop, options, &server).ok());
   EXPECT_EQ(server->Port(), 0);
@@ -257,7 +270,9 @@ TEST(KVServerTest, ReportsStatusAndServesLocalScan) {
                               status_response.role() !=
                                   proto::KV_NODE_ROLE_LEADER ||
                               status_response.leader_id() != 1 ||
-                              !status_response.running()) {
+                              !status_response.running() ||
+                              status_response.voters_size() != 1 ||
+                              status_response.voters(0) != 1) {
                             fail("status response mismatch");
                             return;
                           }
