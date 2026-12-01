@@ -237,20 +237,28 @@ TEST(KVServerTest, ReportsStatusAndServesLocalScan) {
                 return;
               }
               loop.CancelTimer(*connected_timer);
-              stage = "put fixture";
-              proto::KvPutRequest put;
-              put.set_client_id(900);
-              put.set_seq_num(1);
-              put.set_key("local-key");
-              put.set_value("local-value");
+              stage = "batch fixture";
+              proto::KvBatchWriteRequest batch;
+              batch.set_client_id(900);
+              batch.set_seq_num(1);
+              proto::KvWrite* local =
+                  batch.add_writes();
+              local->set_type(proto::KV_COMMAND_TYPE_PUT);
+              local->set_key("local-key");
+              local->set_value("local-value");
+              proto::KvWrite* extra =
+                  batch.add_writes();
+              extra->set_type(proto::KV_COMMAND_TYPE_PUT);
+              extra->set_key("local-key-2");
+              extra->set_value("local-value-2");
               client.Call(
-                  kKvPutRpcMethod, put,
+                  kKvBatchWriteRpcMethod, batch,
                   [&](Status status, const RpcFrame& frame) {
-                    proto::KvPutResponse response;
+                    proto::KvBatchWriteResponse response;
                     if (!status.ok() ||
                         !response.ParseFromString(frame.payload) ||
                         response.status() != proto::STATUS_CODE_OK) {
-                      fail("put fixture failed");
+                      fail("batch fixture failed");
                       return;
                     }
 
@@ -294,11 +302,15 @@ TEST(KVServerTest, ReportsStatusAndServesLocalScan) {
                                         scan_frame.payload) ||
                                     scan_response.status() !=
                                         proto::STATUS_CODE_OK ||
-                                    scan_response.entries_size() != 1 ||
+                                    scan_response.entries_size() != 2 ||
                                     scan_response.entries(0).key() !=
                                         "local-key" ||
                                     scan_response.entries(0).value() !=
-                                        "local-value") {
+                                        "local-value" ||
+                                    scan_response.entries(1).key() !=
+                                        "local-key-2" ||
+                                    scan_response.entries(1).value() !=
+                                        "local-value-2") {
                                   std::ostringstream detail;
                                   detail
                                       << "local scan response mismatch"

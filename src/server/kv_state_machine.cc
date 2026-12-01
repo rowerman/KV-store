@@ -8,9 +8,11 @@
 #include <limits>
 #include <string>
 #include <system_error>
+#include <unordered_set>
 #include <utility>
 
 #include "rpc_kv.pb.h"
+#include "raftkv/rpc/kv_methods.h"
 
 namespace raftkv {
 namespace {
@@ -130,6 +132,42 @@ Status PrepareLsmRestoreCopy(
   return status;
 }
 
+Status ValidateBatchCommand(const proto::KvCommand& command) {
+  if (command.writes_size() == 0 ||
+      static_cast<std::size_t>(command.writes_size()) >
+          kMaxKvBatchWrites) {
+    return Status::InvalidArgument(
+        "kv batch write count is invalid");
+  }
+  if (!command.key().empty() || !command.value().empty()) {
+    return Status::InvalidArgument(
+        "kv batch command contains top-level payload");
+  }
+
+  std::unordered_set<std::string> keys;
+  for (const proto::KvWrite& write : command.writes()) {
+    if (write.type() != proto::KV_COMMAND_TYPE_PUT &&
+        write.type() != proto::KV_COMMAND_TYPE_DELETE) {
+      return Status::InvalidArgument(
+          "kv batch write type is invalid");
+    }
+    if (write.key().empty()) {
+      return Status::InvalidArgument(
+          "kv batch write key is empty");
+    }
+    if (write.type() == proto::KV_COMMAND_TYPE_DELETE &&
+        !write.value().empty()) {
+      return Status::InvalidArgument(
+          "kv batch delete has a value");
+    }
+    if (!keys.insert(write.key()).second) {
+      return Status::InvalidArgument(
+          "kv batch write key is duplicated");
+    }
+  }
+  return Status::OK();
+}
+
 }  // namespace
 
 KVStateMachine::KVStateMachine(StorageEngine* storage)
@@ -151,8 +189,11 @@ Status KVStateMachine::Apply(
           command.data(), static_cast<int>(command.size()))) {
     return Status::Corruption("kv command cannot be decoded");
   }
+  const bool is_batch =
+      decoded.type() == proto::KV_COMMAND_TYPE_BATCH_WRITE;
   if (decoded.type() != proto::KV_COMMAND_TYPE_PUT &&
-      decoded.type() != proto::KV_COMMAND_TYPE_DELETE) {
+      decoded.type() != proto::KV_COMMAND_TYPE_DELETE &&
+      !is_batch) {
     return Status::InvalidArgument("kv command type is invalid");
   }
   if (decoded.client_id() == 0 || decoded.seq_num() == 0) {
@@ -164,6 +205,15 @@ Status KVStateMachine::Apply(
     return Status::InvalidArgument(
         "kv delete command has a value");
   }
+  if (is_batch) {
+    Status status = ValidateBatchCommand(decoded);
+    if (!status.ok()) {
+      return status;
+    }
+  } else if (decoded.writes_size() != 0) {
+    return Status::InvalidArgument(
+        "kv single command contains batch writes");
+  }
 
   // 已执行序号及更小序号直接成功返回，避免重试产生第二次存储写入。
   if (!session_table_.ShouldApply(
@@ -171,14 +221,26 @@ Status KVStateMachine::Apply(
     return Status::OK();
   }
 
-  Status status = decoded.type() == proto::KV_COMMAND_TYPE_PUT
-                      ? storage_->Put(decoded.key(), decoded.value())
-                      : storage_->Delete(decoded.key());
-  if (!status.ok()) {
-    return status;
+  Status status = Status::OK();
+  if (is_batch) {
+    for (const proto::KvWrite& write : decoded.writes()) {
+      status = write.type() == proto::KV_COMMAND_TYPE_PUT
+                   ? storage_->Put(write.key(), write.value())
+                   : storage_->Delete(write.key());
+      if (!status.ok()) {
+        return status;
+      }
+    }
+  } else {
+    status = decoded.type() == proto::KV_COMMAND_TYPE_PUT
+                 ? storage_->Put(decoded.key(), decoded.value())
+                 : storage_->Delete(decoded.key());
+    if (!status.ok()) {
+      return status;
+    }
   }
 
-  // 存储成功后推进水位；失败路径不得污染 SessionTable。
+  // 整批成功后才推进水位；失败重试会用同一序号覆盖已写入部分。
   session_table_.RecordApplied(
       decoded.client_id(), decoded.seq_num());
   return Status::OK();

@@ -218,6 +218,18 @@ struct KVServer::Impl
       return status;
     }
     status = rpc_server->RegisterMethod(
+        kKvBatchWriteRpcMethod,
+        [weak](const RpcFrame& frame, RpcReplyCallback done) {
+          if (auto impl = weak.lock()) {
+            impl->HandleBatchWrite(frame, std::move(done));
+          } else {
+            done(Status::Timeout("kv server is stopped"), nullptr);
+          }
+        });
+    if (!status.ok()) {
+      return status;
+    }
+    status = rpc_server->RegisterMethod(
         kKvGetRpcMethod,
         [weak](const RpcFrame& frame, RpcReplyCallback done) {
           if (auto impl = weak.lock()) {
@@ -359,16 +371,8 @@ struct KVServer::Impl
   }
 
   template <typename Response>
-  void ProposeWrite(
-      proto::KvCommandType type, uint64_t client_id,
-      uint64_t seq_num, std::string key, std::string value,
-      RpcReplyCallback done) {
-    proto::KvCommand command;
-    command.set_type(type);
-    command.set_client_id(client_id);
-    command.set_seq_num(seq_num);
-    command.set_key(std::move(key));
-    command.set_value(std::move(value));
+  void ProposeCommand(
+      proto::KvCommand command, RpcReplyCallback done) {
     std::string payload;
     if (!command.SerializeToString(&payload)) {
       ReplyFailure<Response>(
@@ -403,6 +407,21 @@ struct KVServer::Impl
     if (!post_status.ok()) {
       completion(post_status);
     }
+  }
+
+  template <typename Response>
+  void ProposeWrite(
+      proto::KvCommandType type, uint64_t client_id,
+      uint64_t seq_num, std::string key, std::string value,
+      RpcReplyCallback done) {
+    proto::KvCommand command;
+    command.set_type(type);
+    command.set_client_id(client_id);
+    command.set_seq_num(seq_num);
+    command.set_key(std::move(key));
+    command.set_value(std::move(value));
+    ProposeCommand<Response>(
+        std::move(command), std::move(done));
   }
 
   void HandlePut(const RpcFrame& frame, RpcReplyCallback done) {
@@ -441,6 +460,74 @@ struct KVServer::Impl
         proto::KV_COMMAND_TYPE_DELETE, request.client_id(),
         request.seq_num(), request.key(), std::string(),
         std::move(done));
+  }
+
+  void HandleBatchWrite(
+      const RpcFrame& frame, RpcReplyCallback done) {
+    proto::KvBatchWriteRequest request;
+    if (!request.ParseFromString(frame.payload)) {
+      done(Status::InvalidArgument(
+               "invalid batch write request"),
+           nullptr);
+      return;
+    }
+    if (request.client_id() == 0 || request.seq_num() == 0) {
+      ReplyFailure<proto::KvBatchWriteResponse>(
+          std::move(done),
+          Status::InvalidArgument(
+              "batch write client id or sequence is zero"));
+      return;
+    }
+    if (request.writes_size() == 0 ||
+        static_cast<std::size_t>(request.writes_size()) >
+            kMaxKvBatchWrites) {
+      ReplyFailure<proto::KvBatchWriteResponse>(
+          std::move(done),
+          Status::InvalidArgument(
+              "batch write count is invalid"));
+      return;
+    }
+
+    std::unordered_set<std::string> keys;
+    proto::KvCommand command;
+    command.set_type(proto::KV_COMMAND_TYPE_BATCH_WRITE);
+    command.set_client_id(request.client_id());
+    command.set_seq_num(request.seq_num());
+    for (const proto::KvWrite& write : request.writes()) {
+      if (write.type() != proto::KV_COMMAND_TYPE_PUT &&
+          write.type() != proto::KV_COMMAND_TYPE_DELETE) {
+        ReplyFailure<proto::KvBatchWriteResponse>(
+            std::move(done),
+            Status::InvalidArgument(
+                "batch write type is invalid"));
+        return;
+      }
+      if (write.key().empty()) {
+        ReplyFailure<proto::KvBatchWriteResponse>(
+            std::move(done),
+            Status::InvalidArgument(
+                "batch write key is empty"));
+        return;
+      }
+      if (write.type() == proto::KV_COMMAND_TYPE_DELETE &&
+          !write.value().empty()) {
+        ReplyFailure<proto::KvBatchWriteResponse>(
+            std::move(done),
+            Status::InvalidArgument(
+                "batch delete has a value"));
+        return;
+      }
+      if (!keys.insert(write.key()).second) {
+        ReplyFailure<proto::KvBatchWriteResponse>(
+            std::move(done),
+            Status::InvalidArgument(
+                "batch write key is duplicated"));
+        return;
+      }
+      *command.add_writes() = write;
+    }
+    ProposeCommand<proto::KvBatchWriteResponse>(
+        std::move(command), std::move(done));
   }
 
   void HandleGet(const RpcFrame& frame, RpcReplyCallback done) {

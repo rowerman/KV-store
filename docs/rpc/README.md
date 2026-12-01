@@ -19,7 +19,8 @@
 
 ## Protobuf 与构建约定
 
-- `proto/rpc_kv.proto` 定义客户端 KV 请求和响应。
+- `proto/rpc_kv.proto` 定义客户端 KV 请求和响应，包括单 Key CRUD、Scan 和
+  单次 Raft Proposal 的 `KvBatchWriteRequest/Response`。
 - `proto/rpc_raft.proto` 定义投票、日志复制和快照传输消息。
 - `raftkv_proto` 生成并公开 Protobuf C++ 代码，`raftkv_rpc` 单向依赖
   `raftkv_net` 与 `raftkv_proto`。

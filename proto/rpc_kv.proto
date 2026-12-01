@@ -38,6 +38,21 @@ enum KvCommandType {
   KV_COMMAND_TYPE_UNSPECIFIED = 0;
   KV_COMMAND_TYPE_PUT = 1;
   KV_COMMAND_TYPE_DELETE = 2;
+  KV_COMMAND_TYPE_BATCH_WRITE = 3;
+}
+
+// 批量写中的单个操作；只允许 PUT 或 DELETE。
+message KvWrite {
+  KvCommandType type = 1;
+  bytes key = 2;
+  bytes value = 3;
+}
+
+// 批量写请求；整批只使用一个幂等序号。
+message KvBatchWriteRequest {
+  uint64 client_id = 1;
+  uint64 seq_num = 2;
+  repeated KvWrite writes = 3;
 }
 
 // Get 的读路径；未设置时兼容旧的 linearizable 字段。
@@ -55,8 +70,8 @@ message KvCommand {
   uint64 seq_num = 3;
   bytes key = 4;
   bytes value = 5;
+  repeated KvWrite writes = 6;
 }
-
 
 // Get 请求；可选择线性一致读或允许本地读。
 message KvGetRequest {
@@ -131,6 +146,13 @@ message KvPutResponse {
 
 // Delete 响应。
 message KvDeleteResponse {
+  StatusCode status = 1;
+  string message = 2;
+  string leader_hint = 3;
+}
+
+// 批量写响应。
+message KvBatchWriteResponse {
   StatusCode status = 1;
   string message = 2;
   string leader_hint = 3;

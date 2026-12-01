@@ -1,6 +1,7 @@
 #ifndef RAFTKV_RPC_KV_METHODS_H_
 #define RAFTKV_RPC_KV_METHODS_H_
 
+#include <cstddef>
 #include <cstdint>
 
 namespace raftkv {
@@ -12,6 +13,8 @@ inline constexpr uint32_t kKvGetRpcMethod = 203;
 inline constexpr uint32_t kKvScanRpcMethod = 204;
 inline constexpr uint32_t kKvStatusRpcMethod = 205;
 inline constexpr uint32_t kKvAdminRpcMethod = 206;
+inline constexpr uint32_t kKvBatchWriteRpcMethod = 207;
+inline constexpr std::size_t kMaxKvBatchWrites = 1024;
 
 }  // namespace raftkv
 

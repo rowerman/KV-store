@@ -69,6 +69,29 @@ Status ApplyCommand(
       EncodeCommand(type, client_id, seq_num, key, value));
 }
 
+std::string EncodeBatchCommand(
+    uint64_t client_id, uint64_t seq_num,
+    const std::vector<proto::KvWrite>& writes) {
+  proto::KvCommand command;
+  command.set_type(proto::KV_COMMAND_TYPE_BATCH_WRITE);
+  command.set_client_id(client_id);
+  command.set_seq_num(seq_num);
+  for (const proto::KvWrite& write : writes) {
+    *command.add_writes() = write;
+  }
+  return command.SerializeAsString();
+}
+
+proto::KvWrite MakeWrite(
+    proto::KvCommandType type, const std::string& key,
+    const std::string& value = {}) {
+  proto::KvWrite write;
+  write.set_type(type);
+  write.set_key(key);
+  write.set_value(value);
+  return write;
+}
+
 std::string ReadFile(const std::string& path) {
   std::ifstream input(path, std::ios::binary);
   if (!input.is_open()) {
@@ -222,6 +245,74 @@ TEST(KVStateMachineTest, RejectsMalformedCommandsBeforeStorage) {
   EXPECT_EQ(tree->Get("a", &value).code(), Code::kNotFound);
 }
 
+TEST(KVStateMachineTest, AppliesBatchAndDeduplicatesWholeCommand) {
+  TempDir directory;
+  std::unique_ptr<LSMTree> tree;
+  ASSERT_TRUE(
+      LSMTree::Open(directory.Path("db"), &tree).ok());
+  KVStateMachine machine(tree.get());
+
+  ASSERT_TRUE(tree->Put("remove", "old").ok());
+  std::vector<proto::KvWrite> writes{
+      MakeWrite(proto::KV_COMMAND_TYPE_PUT, "lock", "lock-value"),
+      MakeWrite(proto::KV_COMMAND_TYPE_PUT, "data", "data-value"),
+      MakeWrite(proto::KV_COMMAND_TYPE_DELETE, "remove"),
+  };
+  ASSERT_TRUE(
+      machine.Apply(1, EncodeBatchCommand(3, 1, writes)).ok());
+
+  std::string value;
+  ASSERT_TRUE(tree->Get("lock", &value).ok());
+  EXPECT_EQ(value, "lock-value");
+  ASSERT_TRUE(tree->Get("data", &value).ok());
+  EXPECT_EQ(value, "data-value");
+  EXPECT_EQ(tree->Get("remove", &value).code(), Code::kNotFound);
+
+  writes[0].set_value("retry-must-not-win");
+  ASSERT_TRUE(
+      machine.Apply(2, EncodeBatchCommand(3, 1, writes)).ok());
+  ASSERT_TRUE(tree->Get("lock", &value).ok());
+  EXPECT_EQ(value, "lock-value");
+}
+
+TEST(KVStateMachineTest, RejectsMalformedBatchCommands) {
+  TempDir directory;
+  std::unique_ptr<LSMTree> tree;
+  ASSERT_TRUE(
+      LSMTree::Open(directory.Path("db"), &tree).ok());
+  KVStateMachine machine(tree.get());
+
+  EXPECT_EQ(
+      machine.Apply(
+          1, EncodeBatchCommand(1, 1, {})).code(),
+      Code::kInvalidArgument);
+
+  std::vector<proto::KvWrite> duplicate{
+      MakeWrite(proto::KV_COMMAND_TYPE_PUT, "same", "one"),
+      MakeWrite(proto::KV_COMMAND_TYPE_DELETE, "same"),
+  };
+  EXPECT_EQ(
+      machine.Apply(
+          2, EncodeBatchCommand(1, 1, duplicate)).code(),
+      Code::kInvalidArgument);
+
+  std::vector<proto::KvWrite> delete_with_value{
+      MakeWrite(proto::KV_COMMAND_TYPE_DELETE, "key", "bad"),
+  };
+  EXPECT_EQ(
+      machine.Apply(
+          3, EncodeBatchCommand(1, 1, delete_with_value)).code(),
+      Code::kInvalidArgument);
+
+  std::vector<proto::KvWrite> invalid_type{
+      MakeWrite(proto::KV_COMMAND_TYPE_BATCH_WRITE, "key"),
+  };
+  EXPECT_EQ(
+      machine.Apply(
+          4, EncodeBatchCommand(1, 1, invalid_type)).code(),
+      Code::kInvalidArgument);
+}
+
 TEST(KVStateMachineTest, StorageFailureDoesNotAdvanceSession) {
   FailingStorage storage;
   storage.fail_writes = true;
@@ -238,6 +329,27 @@ TEST(KVStateMachineTest, StorageFailureDoesNotAdvanceSession) {
   EXPECT_EQ(storage.put_calls, 2U);
   EXPECT_TRUE(machine.Apply(3, command).ok());
   EXPECT_EQ(storage.put_calls, 2U);
+}
+
+TEST(KVStateMachineTest, BatchFailureDoesNotAdvanceSession) {
+  FailingStorage storage;
+  storage.fail_writes = true;
+  KVStateMachine machine(&storage);
+  const std::vector<proto::KvWrite> writes{
+      MakeWrite(proto::KV_COMMAND_TYPE_PUT, "a", "one"),
+      MakeWrite(proto::KV_COMMAND_TYPE_PUT, "b", "two"),
+  };
+  const std::string command =
+      EncodeBatchCommand(5, 10, writes);
+
+  EXPECT_EQ(machine.Apply(1, command).code(), Code::kIOError);
+  EXPECT_EQ(storage.put_calls, 1U);
+
+  storage.fail_writes = false;
+  EXPECT_TRUE(machine.Apply(2, command).ok());
+  EXPECT_EQ(storage.put_calls, 3U);
+  EXPECT_TRUE(machine.Apply(3, command).ok());
+  EXPECT_EQ(storage.put_calls, 3U);
 }
 
 TEST(KVStateMachineTest, SnapshotRollsBackAndCanBeLoadedRepeatedly) {
