@@ -22,6 +22,9 @@ Leader 路由提示、幂等去重及节点生命周期管理。
 - BatchWrite 最多包含 1024 个操作，整批共享一个幂等序号。批次内 Key 必须唯一，
   每个操作只能是 Put/Delete，Delete 不得携带 Value。状态机仅在整批成功后推进
   SessionTable 水位；失败重试会用同一序号覆盖已写入部分。
+- BatchWrite 携带条件时使用 `CHECK_AND_BATCH_WRITE` 命令。状态机在同一 Apply 内
+  依次校验 Key 不存在、Key 值匹配或范围为空，全部通过后才执行写集；条件失败不
+  写存储，也不推进 SessionTable。
 - SessionTable 快照文件依次包含 `RFTSESS1` magic、版本、记录数量、按客户端 ID
   升序排列的 `(client_id, seq_num)` 和整体 CRC32。
 - SessionTable 保存先编码完整文件，再写同目录临时文件；文件 `fsync` 后原子 rename，
@@ -80,8 +83,9 @@ Leader 路由提示、幂等去重及节点生命周期管理。
 - 客户端 RPC 固定为 Put 201、Delete 202、Get 203、Scan 204、Status 205、
   Admin 206、BatchWrite 207。
 - BatchWrite 在 RPC 边界校验操作类型、数量、重复 Key 和 Delete Value，再将整批
-  编码为一条 `KvCommand` 并投递一个 ProposeEvent。ReadIndex 读只在该命令推进
-  `last_applied` 后完成，因此不会观察到普通一致读路径上的批次中间状态。
+  编码为一条 `KvCommand` 并投递一个 ProposeEvent；条件数量、类型及字段组合也在
+  RPC 边界校验。ReadIndex 读只在该命令推进 `last_applied` 后完成，因此不会观察到
+  普通一致读路径上的批次中间状态。
 - 写请求在 RPC IO 线程完成解码和 client_id/seq_num 校验，编码为 KvCommand 后投递
   ProposeEvent。只有日志提交并 Apply 后才返回业务成功。
 - 重复写使用相同 client_id/seq_num 会重复形成日志，但 SessionTable 会跳过第二次

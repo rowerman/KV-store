@@ -82,6 +82,37 @@ std::string EncodeBatchCommand(
   return command.SerializeAsString();
 }
 
+std::string EncodeConditionalCommand(
+    uint64_t client_id, uint64_t seq_num,
+    const std::vector<proto::KvWrite>& writes,
+    const std::vector<proto::KvWriteCondition>& conditions) {
+  proto::KvCommand command;
+  command.set_type(
+      proto::KV_COMMAND_TYPE_CHECK_AND_BATCH_WRITE);
+  command.set_client_id(client_id);
+  command.set_seq_num(seq_num);
+  for (const proto::KvWrite& write : writes) {
+    *command.add_writes() = write;
+  }
+  for (const proto::KvWriteCondition& condition : conditions) {
+    *command.add_conditions() = condition;
+  }
+  return command.SerializeAsString();
+}
+
+proto::KvWriteCondition MakeCondition(
+    proto::KvWriteConditionType type,
+    const std::string& key,
+    const std::string& end_key = {},
+    const std::string& value = {}) {
+  proto::KvWriteCondition condition;
+  condition.set_type(type);
+  condition.set_key(key);
+  condition.set_end_key(end_key);
+  condition.set_value(value);
+  return condition;
+}
+
 proto::KvWrite MakeWrite(
     proto::KvCommandType type, const std::string& key,
     const std::string& value = {}) {
@@ -483,6 +514,139 @@ TEST(KVStateMachineTest, SnapshotRequiresEmptyDirectory) {
   WriteFile(state_directory + "/foreign", "data");
   EXPECT_EQ(
       machine.TakeSnapshot(1, state_directory).code(),
+      Code::kInvalidArgument);
+}
+
+TEST(KVStateMachineTest, ConditionalBatchChecksAllConditionsBeforeWrites) {
+  TempDir directory;
+  std::unique_ptr<LSMTree> tree;
+  ASSERT_TRUE(
+      LSMTree::Open(directory.Path("db"), &tree).ok());
+  KVStateMachine machine(tree.get());
+  ASSERT_TRUE(tree->Put("owned", "old").ok());
+
+  const std::vector<proto::KvWrite> writes{
+      MakeWrite(proto::KV_COMMAND_TYPE_PUT, "new", "value"),
+      MakeWrite(proto::KV_COMMAND_TYPE_DELETE, "owned"),
+  };
+  const std::vector<proto::KvWriteCondition> conditions{
+      MakeCondition(
+          proto::KV_WRITE_CONDITION_TYPE_KEY_NOT_EXISTS, "new"),
+      MakeCondition(
+          proto::KV_WRITE_CONDITION_TYPE_KEY_EQUALS,
+          "owned", "", "old"),
+      MakeCondition(
+          proto::KV_WRITE_CONDITION_TYPE_RANGE_EMPTY,
+          "range:a", "range:z"),
+  };
+
+  ASSERT_TRUE(
+      machine.Apply(
+          1, EncodeConditionalCommand(
+                 1, 1, writes, conditions))
+          .ok());
+  std::string value;
+  ASSERT_TRUE(tree->Get("new", &value).ok());
+  EXPECT_EQ(value, "value");
+  EXPECT_EQ(tree->Get("owned", &value).code(), Code::kNotFound);
+}
+
+TEST(KVStateMachineTest, FailedConditionDoesNotWriteOrAdvanceSession) {
+  TempDir directory;
+  std::unique_ptr<LSMTree> tree;
+  ASSERT_TRUE(
+      LSMTree::Open(directory.Path("db"), &tree).ok());
+  KVStateMachine machine(tree.get());
+  ASSERT_TRUE(tree->Put("locked", "other").ok());
+
+  const std::vector<proto::KvWrite> writes{
+      MakeWrite(proto::KV_COMMAND_TYPE_PUT, "written", "value"),
+  };
+  const std::vector<proto::KvWriteCondition> conditions{
+      MakeCondition(
+          proto::KV_WRITE_CONDITION_TYPE_KEY_NOT_EXISTS, "locked"),
+  };
+  EXPECT_EQ(
+      machine.Apply(
+          1, EncodeConditionalCommand(
+                 2, 1, writes, conditions))
+          .code(),
+      Code::kInvalidArgument);
+  std::string value;
+  EXPECT_EQ(tree->Get("written", &value).code(), Code::kNotFound);
+
+  ASSERT_TRUE(
+      ApplyCommand(
+          &machine, 2, proto::KV_COMMAND_TYPE_PUT,
+          2, 1, "written", "retry-ok")
+          .ok());
+  ASSERT_TRUE(tree->Get("written", &value).ok());
+  EXPECT_EQ(value, "retry-ok");
+}
+
+TEST(KVStateMachineTest, ConditionalRetryIsIdempotentAfterConditionChanges) {
+  TempDir directory;
+  std::unique_ptr<LSMTree> tree;
+  ASSERT_TRUE(
+      LSMTree::Open(directory.Path("db"), &tree).ok());
+  KVStateMachine machine(tree.get());
+
+  const std::vector<proto::KvWrite> writes{
+      MakeWrite(proto::KV_COMMAND_TYPE_PUT, "lock", "mine"),
+  };
+  const std::vector<proto::KvWriteCondition> conditions{
+      MakeCondition(
+          proto::KV_WRITE_CONDITION_TYPE_KEY_NOT_EXISTS, "lock"),
+  };
+  const std::string command =
+      EncodeConditionalCommand(3, 7, writes, conditions);
+  ASSERT_TRUE(machine.Apply(1, command).ok());
+  ASSERT_TRUE(machine.Apply(2, command).ok());
+  std::string value;
+  ASSERT_TRUE(tree->Get("lock", &value).ok());
+  EXPECT_EQ(value, "mine");
+}
+
+TEST(KVStateMachineTest, RejectsInvalidWriteConditions) {
+  TempDir directory;
+  std::unique_ptr<LSMTree> tree;
+  ASSERT_TRUE(
+      LSMTree::Open(directory.Path("db"), &tree).ok());
+  KVStateMachine machine(tree.get());
+  const std::vector<proto::KvWrite> writes{
+      MakeWrite(proto::KV_COMMAND_TYPE_PUT, "key", "value"),
+  };
+
+  const std::vector<proto::KvWriteCondition> no_key{
+      MakeCondition(
+          proto::KV_WRITE_CONDITION_TYPE_KEY_NOT_EXISTS, ""),
+  };
+  EXPECT_EQ(
+      machine.Apply(
+          1, EncodeConditionalCommand(4, 1, writes, no_key))
+          .code(),
+      Code::kInvalidArgument);
+
+  const std::vector<proto::KvWriteCondition> bad_range{
+      MakeCondition(
+          proto::KV_WRITE_CONDITION_TYPE_RANGE_EMPTY,
+          "z", "a"),
+  };
+  EXPECT_EQ(
+      machine.Apply(
+          2, EncodeConditionalCommand(4, 2, writes, bad_range))
+          .code(),
+      Code::kInvalidArgument);
+
+  const std::vector<proto::KvWriteCondition> extra_value{
+      MakeCondition(
+          proto::KV_WRITE_CONDITION_TYPE_KEY_NOT_EXISTS,
+          "key", "", "unexpected"),
+  };
+  EXPECT_EQ(
+      machine.Apply(
+          3, EncodeConditionalCommand(4, 3, writes, extra_value))
+          .code(),
       Code::kInvalidArgument);
 }
 

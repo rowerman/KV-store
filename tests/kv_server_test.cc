@@ -262,9 +262,39 @@ TEST(KVServerTest, ReportsStatusAndServesLocalScan) {
                       return;
                     }
 
-                    stage = "status";
-                    proto::KvStatusRequest status_request;
+                    stage = "conditional batch";
+                    proto::KvBatchWriteRequest conditional;
+                    conditional.set_client_id(901);
+                    conditional.set_seq_num(1);
+                    proto::KvWrite* guarded =
+                        conditional.add_writes();
+                    guarded->set_type(
+                        proto::KV_COMMAND_TYPE_PUT);
+                    guarded->set_key("local-key-3");
+                    guarded->set_value("local-value-3");
+                    proto::KvWriteCondition* condition =
+                        conditional.add_conditions();
+                    condition->set_type(
+                        proto::KV_WRITE_CONDITION_TYPE_KEY_NOT_EXISTS);
+                    condition->set_key("local-key-3");
                     client.Call(
+                        kKvBatchWriteRpcMethod, conditional,
+                        [&](Status conditional_status,
+                            const RpcFrame& conditional_frame) {
+                          proto::KvBatchWriteResponse
+                              conditional_response;
+                          if (!conditional_status.ok() ||
+                              !conditional_response.ParseFromString(
+                                  conditional_frame.payload) ||
+                              conditional_response.status() !=
+                                  proto::STATUS_CODE_OK) {
+                            fail("conditional batch failed");
+                            return;
+                          }
+
+                          stage = "status";
+                          proto::KvStatusRequest status_request;
+                          client.Call(
                         kKvStatusRpcMethod, status_request,
                         [&](Status status_result,
                             const RpcFrame& status_frame) {
@@ -302,7 +332,7 @@ TEST(KVServerTest, ReportsStatusAndServesLocalScan) {
                                         scan_frame.payload) ||
                                     scan_response.status() !=
                                         proto::STATUS_CODE_OK ||
-                                    scan_response.entries_size() != 2 ||
+                                    scan_response.entries_size() != 3 ||
                                     scan_response.entries(0).key() !=
                                         "local-key" ||
                                     scan_response.entries(0).value() !=
@@ -310,7 +340,11 @@ TEST(KVServerTest, ReportsStatusAndServesLocalScan) {
                                     scan_response.entries(1).key() !=
                                         "local-key-2" ||
                                     scan_response.entries(1).value() !=
-                                        "local-value-2") {
+                                        "local-value-2" ||
+                                    scan_response.entries(2).key() !=
+                                        "local-key-3" ||
+                                    scan_response.entries(2).value() !=
+                                        "local-value-3") {
                                   std::ostringstream detail;
                                   detail
                                       << "local scan response mismatch"
@@ -337,6 +371,8 @@ TEST(KVServerTest, ReportsStatusAndServesLocalScan) {
                                 finish();
                               },
                               2000);
+                        },
+                        2000);
                         },
                         2000);
                   },

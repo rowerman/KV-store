@@ -15,6 +15,7 @@ inline constexpr uint32_t kKvStatusRpcMethod = 205;
 inline constexpr uint32_t kKvAdminRpcMethod = 206;
 inline constexpr uint32_t kKvBatchWriteRpcMethod = 207;
 inline constexpr std::size_t kMaxKvBatchWrites = 1024;
+inline constexpr std::size_t kMaxKvWriteConditions = 2048;
 
 }  // namespace raftkv
 

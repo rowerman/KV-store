@@ -39,6 +39,7 @@ enum KvCommandType {
   KV_COMMAND_TYPE_PUT = 1;
   KV_COMMAND_TYPE_DELETE = 2;
   KV_COMMAND_TYPE_BATCH_WRITE = 3;
+  KV_COMMAND_TYPE_CHECK_AND_BATCH_WRITE = 4;
 }
 
 // 批量写中的单个操作；只允许 PUT 或 DELETE。
@@ -48,11 +49,31 @@ message KvWrite {
   bytes value = 3;
 }
 
+// 条件批量写的校验类型。
+enum KvWriteConditionType {
+  KV_WRITE_CONDITION_TYPE_UNSPECIFIED = 0;
+  KV_WRITE_CONDITION_TYPE_KEY_NOT_EXISTS = 1;
+  KV_WRITE_CONDITION_TYPE_KEY_EQUALS = 2;
+  KV_WRITE_CONDITION_TYPE_RANGE_EMPTY = 3;
+}
+
+// 写集执行前必须满足的条件。
+message KvWriteCondition {
+  KvWriteConditionType type = 1;
+  // Key 不存在和 Key 值匹配使用 key；范围为空使用 [key, end_key)。
+  bytes key = 2;
+  bytes end_key = 3;
+  // Key 值匹配的期望值。
+  bytes value = 4;
+}
+
 // 批量写请求；整批只使用一个幂等序号。
 message KvBatchWriteRequest {
   uint64 client_id = 1;
   uint64 seq_num = 2;
   repeated KvWrite writes = 3;
+  // 非空时先校验全部条件，再执行 writes。
+  repeated KvWriteCondition conditions = 4;
 }
 
 // Get 的读路径；未设置时兼容旧的 linearizable 字段。
@@ -71,6 +92,7 @@ message KvCommand {
   bytes key = 4;
   bytes value = 5;
   repeated KvWrite writes = 6;
+  repeated KvWriteCondition conditions = 7;
 }
 
 // Get 请求；可选择线性一致读或允许本地读。

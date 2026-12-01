@@ -10,6 +10,7 @@
 #include <system_error>
 #include <unordered_set>
 #include <utility>
+#include <vector>
 
 #include "rpc_kv.pb.h"
 #include "raftkv/rpc/kv_methods.h"
@@ -168,6 +169,110 @@ Status ValidateBatchCommand(const proto::KvCommand& command) {
   return Status::OK();
 }
 
+Status ValidateWriteConditions(const proto::KvCommand& command) {
+  if (command.conditions_size() == 0 ||
+      static_cast<std::size_t>(command.conditions_size()) >
+          kMaxKvWriteConditions) {
+    return Status::InvalidArgument(
+        "kv write condition count is invalid");
+  }
+
+  for (const proto::KvWriteCondition& condition :
+       command.conditions()) {
+    if (condition.key().empty()) {
+      return Status::InvalidArgument(
+          "kv write condition key is empty");
+    }
+    switch (condition.type()) {
+      case proto::KV_WRITE_CONDITION_TYPE_KEY_NOT_EXISTS:
+        if (!condition.end_key().empty() ||
+            !condition.value().empty()) {
+          return Status::InvalidArgument(
+              "kv key-not-exists condition has extra fields");
+        }
+        break;
+      case proto::KV_WRITE_CONDITION_TYPE_KEY_EQUALS:
+        if (!condition.end_key().empty()) {
+          return Status::InvalidArgument(
+              "kv key-equals condition has end key");
+        }
+        break;
+      case proto::KV_WRITE_CONDITION_TYPE_RANGE_EMPTY:
+        if (condition.end_key().empty() ||
+            condition.key() >= condition.end_key() ||
+            !condition.value().empty()) {
+          return Status::InvalidArgument(
+              "kv range-empty condition is invalid");
+        }
+        break;
+      case proto::KV_WRITE_CONDITION_TYPE_UNSPECIFIED:
+        return Status::InvalidArgument(
+            "kv write condition type is invalid");
+      default:
+        return Status::InvalidArgument(
+            "kv write condition type is invalid");
+    }
+  }
+  return Status::OK();
+}
+
+Status CheckConditions(
+    StorageEngine* storage,
+    const google::protobuf::RepeatedPtrField<
+        proto::KvWriteCondition>& conditions) {
+  for (const proto::KvWriteCondition& condition : conditions) {
+    switch (condition.type()) {
+      case proto::KV_WRITE_CONDITION_TYPE_KEY_NOT_EXISTS: {
+        std::string value;
+        const Status status = storage->Get(condition.key(), &value);
+        if (status.code() == Code::kNotFound) {
+          break;
+        }
+        if (!status.ok()) {
+          return status;
+        }
+        return Status::InvalidArgument(
+            "kv key-not-exists condition failed");
+      }
+      case proto::KV_WRITE_CONDITION_TYPE_KEY_EQUALS: {
+        std::string value;
+        const Status status = storage->Get(condition.key(), &value);
+        if (!status.ok()) {
+          return status.code() == Code::kNotFound
+                     ? Status::InvalidArgument(
+                           "kv key-equals condition failed")
+                     : status;
+        }
+        if (value != condition.value()) {
+          return Status::InvalidArgument(
+              "kv key-equals condition failed");
+        }
+        break;
+      }
+      case proto::KV_WRITE_CONDITION_TYPE_RANGE_EMPTY: {
+        std::vector<std::pair<std::string, std::string>> entries;
+        const Status status = storage->Scan(
+            condition.key(), condition.end_key(), 1, &entries);
+        if (!status.ok()) {
+          return status;
+        }
+        if (!entries.empty()) {
+          return Status::InvalidArgument(
+              "kv range-empty condition failed");
+        }
+        break;
+      }
+      case proto::KV_WRITE_CONDITION_TYPE_UNSPECIFIED:
+        return Status::InvalidArgument(
+            "kv write condition type is invalid");
+      default:
+        return Status::InvalidArgument(
+            "kv write condition type is invalid");
+    }
+  }
+  return Status::OK();
+}
+
 }  // namespace
 
 KVStateMachine::KVStateMachine(StorageEngine* storage)
@@ -191,9 +296,12 @@ Status KVStateMachine::Apply(
   }
   const bool is_batch =
       decoded.type() == proto::KV_COMMAND_TYPE_BATCH_WRITE;
+  const bool is_check_and_batch =
+      decoded.type() ==
+      proto::KV_COMMAND_TYPE_CHECK_AND_BATCH_WRITE;
   if (decoded.type() != proto::KV_COMMAND_TYPE_PUT &&
       decoded.type() != proto::KV_COMMAND_TYPE_DELETE &&
-      !is_batch) {
+      !is_batch && !is_check_and_batch) {
     return Status::InvalidArgument("kv command type is invalid");
   }
   if (decoded.client_id() == 0 || decoded.seq_num() == 0) {
@@ -205,14 +313,24 @@ Status KVStateMachine::Apply(
     return Status::InvalidArgument(
         "kv delete command has a value");
   }
-  if (is_batch) {
-    Status status = ValidateBatchCommand(decoded);
+  Status status = Status::OK();
+  if (is_batch || is_check_and_batch) {
+    status = ValidateBatchCommand(decoded);
     if (!status.ok()) {
       return status;
     }
   } else if (decoded.writes_size() != 0) {
     return Status::InvalidArgument(
         "kv single command contains batch writes");
+  }
+  if (is_check_and_batch) {
+    status = ValidateWriteConditions(decoded);
+  } else if (decoded.conditions_size() != 0) {
+    status = Status::InvalidArgument(
+        "kv command contains unexpected conditions");
+  }
+  if (!status.ok()) {
+    return status;
   }
 
   // 已执行序号及更小序号直接成功返回，避免重试产生第二次存储写入。
@@ -221,8 +339,15 @@ Status KVStateMachine::Apply(
     return Status::OK();
   }
 
-  Status status = Status::OK();
-  if (is_batch) {
+  // 同一状态机 Apply 内先检查全部条件，再执行写集。
+  if (is_check_and_batch) {
+    status = CheckConditions(storage_, decoded.conditions());
+    if (!status.ok()) {
+      return status;
+    }
+  }
+
+  if (is_batch || is_check_and_batch) {
     for (const proto::KvWrite& write : decoded.writes()) {
       status = write.type() == proto::KV_COMMAND_TYPE_PUT
                    ? storage_->Put(write.key(), write.value())

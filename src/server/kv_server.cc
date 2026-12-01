@@ -17,6 +17,7 @@
 #include "rpc_kv.pb.h"
 #include "raftkv/net/event_loop.h"
 #include "raftkv/raft/raft_log.h"
+#include "raftkv/rpc/kv_methods.h"
 #include "raftkv/rpc/rpc_server.h"
 #include "raftkv/server/kv_state_machine.h"
 
@@ -158,6 +159,44 @@ proto::StatusCode ToProtoStatusCode(Code code) {
       return proto::STATUS_CODE_INTERNAL;
   }
   return proto::STATUS_CODE_INTERNAL;
+}
+
+Status ValidateWriteCondition(
+    const proto::KvWriteCondition& condition) {
+  if (condition.key().empty()) {
+    return Status::InvalidArgument(
+        "batch write condition key is empty");
+  }
+  switch (condition.type()) {
+    case proto::KV_WRITE_CONDITION_TYPE_KEY_NOT_EXISTS:
+      if (!condition.end_key().empty() ||
+          !condition.value().empty()) {
+        return Status::InvalidArgument(
+            "key-not-exists condition has extra fields");
+      }
+      break;
+    case proto::KV_WRITE_CONDITION_TYPE_KEY_EQUALS:
+      if (!condition.end_key().empty()) {
+        return Status::InvalidArgument(
+            "key-equals condition has end key");
+      }
+      break;
+    case proto::KV_WRITE_CONDITION_TYPE_RANGE_EMPTY:
+      if (condition.end_key().empty() ||
+          condition.key() >= condition.end_key() ||
+          !condition.value().empty()) {
+        return Status::InvalidArgument(
+            "range-empty condition is invalid");
+      }
+      break;
+    case proto::KV_WRITE_CONDITION_TYPE_UNSPECIFIED:
+      return Status::InvalidArgument(
+          "batch write condition type is invalid");
+    default:
+      return Status::InvalidArgument(
+          "batch write condition type is invalid");
+  }
+  return Status::OK();
 }
 
 template <typename Response>
@@ -487,10 +526,21 @@ struct KVServer::Impl
               "batch write count is invalid"));
       return;
     }
+    if (static_cast<std::size_t>(request.conditions_size()) >
+        kMaxKvWriteConditions) {
+      ReplyFailure<proto::KvBatchWriteResponse>(
+          std::move(done),
+          Status::InvalidArgument(
+              "batch write condition count is invalid"));
+      return;
+    }
 
     std::unordered_set<std::string> keys;
     proto::KvCommand command;
-    command.set_type(proto::KV_COMMAND_TYPE_BATCH_WRITE);
+    command.set_type(
+        request.conditions_size() == 0
+            ? proto::KV_COMMAND_TYPE_BATCH_WRITE
+            : proto::KV_COMMAND_TYPE_CHECK_AND_BATCH_WRITE);
     command.set_client_id(request.client_id());
     command.set_seq_num(request.seq_num());
     for (const proto::KvWrite& write : request.writes()) {
@@ -525,6 +575,16 @@ struct KVServer::Impl
         return;
       }
       *command.add_writes() = write;
+    }
+    for (const proto::KvWriteCondition& condition :
+         request.conditions()) {
+      const Status status = ValidateWriteCondition(condition);
+      if (!status.ok()) {
+        ReplyFailure<proto::KvBatchWriteResponse>(
+            std::move(done), status);
+        return;
+      }
+      *command.add_conditions() = condition;
     }
     ProposeCommand<proto::KvBatchWriteResponse>(
         std::move(command), std::move(done));
