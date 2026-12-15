@@ -26,6 +26,7 @@ struct CommandLineOptions {
   std::string listen_ip = "0.0.0.0";
   std::string data_directory;
   int rpc_io_threads = 0;
+  bool has_rpc_io_threads = false;
   std::string server_config;
 };
 
@@ -218,6 +219,7 @@ Status ParseCommandLine(
       if (!status.ok() || options->rpc_io_threads < 0) {
         return Status::InvalidArgument("invalid --rpc-io-threads");
       }
+      options->has_rpc_io_threads = true;
     } else if (StartsWith(argument, "--config=")) {
       options->server_config = argument.substr(9);
       if (options->server_config.empty()) {
@@ -315,6 +317,9 @@ int main(int argc, char** argv) {
       pthread_sigmask(SIG_UNBLOCK, &signals, nullptr);
       return 1;
     }
+  }
+  if (command_line.has_rpc_io_threads) {
+    options.rpc_io_threads = command_line.rpc_io_threads;
   }
 
   std::unique_ptr<KVServer> server;

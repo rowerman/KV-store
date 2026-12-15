@@ -276,7 +276,34 @@ Status CheckConditions(
 }  // namespace
 
 KVStateMachine::KVStateMachine(StorageEngine* storage)
-    : storage_(storage) {}
+    : KVStateMachine(storage, {}) {}
+
+KVStateMachine::KVStateMachine(
+    StorageEngine* storage, std::string session_table_path)
+    : storage_(storage),
+      session_table_path_(std::move(session_table_path)) {}
+
+Status KVStateMachine::LoadSessionTable() {
+  if (session_table_path_.empty()) {
+    return Status::OK();
+  }
+  std::error_code error;
+  if (!fs::exists(session_table_path_, error)) {
+    if (error) {
+      return Status::IOError(
+          "inspect session table: " + error.message());
+    }
+    return Status::OK();
+  }
+  return session_table_.Load(session_table_path_);
+}
+
+Status KVStateMachine::PersistSessionTable() {
+  if (session_table_path_.empty()) {
+    return Status::OK();
+  }
+  return session_table_.Save(session_table_path_);
+}
 
 Status KVStateMachine::Apply(
     uint64_t, const std::string& command) {
@@ -368,7 +395,7 @@ Status KVStateMachine::Apply(
   // 整批成功后才推进水位；失败重试会用同一序号覆盖已写入部分。
   session_table_.RecordApplied(
       decoded.client_id(), decoded.seq_num());
-  return Status::OK();
+  return PersistSessionTable();
 }
 
 Status KVStateMachine::TakeSnapshot(
@@ -456,7 +483,7 @@ Status KVStateMachine::LoadSnapshot(
         "remove lsm restore temporary directory: " +
         error.message());
   }
-  return Status::OK();
+  return PersistSessionTable();
 }
 
 }  // namespace raftkv

@@ -974,8 +974,13 @@ Status KVServer::Create(
   if (!status.ok()) {
     return status;
   }
-  std::unique_ptr<StateMachine> state_machine =
-      std::make_unique<KVStateMachine>(lsm_tree.get());
+  auto state_machine = std::make_unique<KVStateMachine>(
+      lsm_tree.get(),
+      JoinPath(options.data_directory, "session_table.bin"));
+  status = state_machine->LoadSessionTable();
+  if (!status.ok()) {
+    return status;
+  }
 
   std::unique_ptr<RaftLog> raft_log;
   status = RaftLog::Open(

@@ -1,26 +1,15 @@
 #include "raftkv/server/server_config.h"
 
 #include <charconv>
-#include <fstream>
 #include <sstream>
 #include <string>
 #include <string_view>
-#include <unordered_map>
 #include <utility>
+
+#include "raftkv/common/config_file.h"
 
 namespace raftkv {
 namespace {
-
-using Values = std::unordered_map<std::string, std::string>;
-
-std::string_view Trim(std::string_view value) {
-  const size_t begin = value.find_first_not_of(" \t\r");
-  if (begin == std::string_view::npos) {
-    return {};
-  }
-  const size_t end = value.find_last_not_of(" \t\r");
-  return value.substr(begin, end - begin + 1);
-}
 
 template <typename Integer>
 Status ParseInteger(
@@ -57,7 +46,7 @@ Status ParseBool(std::string_view text, bool* output) {
 }
 
 Status Take(
-    Values* values, const char* key, std::string* output) {
+    ConfigValues* values, const char* key, std::string* output) {
   if (values == nullptr || key == nullptr || output == nullptr) {
     return Status::InvalidArgument("server config lookup is null");
   }
@@ -73,53 +62,17 @@ Status Take(
 
 template <typename Integer>
 Status TakeInteger(
-    Values* values, const char* key, Integer* output) {
+    ConfigValues* values, const char* key, Integer* output) {
   std::string text;
   Status status = Take(values, key, &text);
   return status.ok() ? ParseInteger(text, output) : status;
 }
 
 Status TakeBool(
-    Values* values, const char* key, bool* output) {
+    ConfigValues* values, const char* key, bool* output) {
   std::string text;
   Status status = Take(values, key, &text);
   return status.ok() ? ParseBool(text, output) : status;
-}
-
-Status ParseValues(std::istream& input, Values* values) {
-  if (values == nullptr) {
-    return Status::InvalidArgument("server config output is null");
-  }
-  std::string line;
-  size_t line_number = 0;
-  while (std::getline(input, line)) {
-    ++line_number;
-    const std::string_view trimmed = Trim(line);
-    if (trimmed.empty() || trimmed.front() == '#') {
-      continue;
-    }
-    const size_t separator = trimmed.find('=');
-    if (separator == std::string_view::npos) {
-      return Status::InvalidArgument(
-          "server config line has no '=': " +
-          std::to_string(line_number));
-    }
-    const std::string key(Trim(trimmed.substr(0, separator)));
-    const std::string_view value = Trim(trimmed.substr(separator + 1));
-    if (key.empty() || value.empty()) {
-      return Status::InvalidArgument(
-          "server config key or value is empty: " +
-          std::to_string(line_number));
-    }
-    if (!values->emplace(key, std::string(value)).second) {
-      return Status::InvalidArgument(
-          "server config key is duplicated: " + key);
-    }
-  }
-  if (!input.eof()) {
-    return Status::IOError("failed while reading server config");
-  }
-  return Status::OK();
 }
 
 std::string JsonString(std::string_view value) {
@@ -176,13 +129,8 @@ Status LoadServerRuntimeConfig(
     return Status::InvalidArgument(
         "server config path or options is empty");
   }
-  std::ifstream input(path);
-  if (!input) {
-    return Status::IOError("cannot open server config: " + path);
-  }
-
-  Values values;
-  Status status = ParseValues(input, &values);
+  ConfigValues values;
+  Status status = ReadConfigFile(path, &values);
   if (!status.ok()) {
     return status;
   }

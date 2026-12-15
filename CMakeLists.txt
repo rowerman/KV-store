@@ -71,6 +71,7 @@ enable_testing()
 
 add_library(raftkv_common STATIC
   src/common/coding.cc
+  src/common/config_file.cc
   src/common/crc32.cc
   src/common/logger.cc
 )
@@ -270,6 +271,12 @@ target_link_libraries(common_logger_test PRIVATE
 
 add_executable(common_mpsc_queue_test tests/common_mpsc_queue_test.cc)
 target_link_libraries(common_mpsc_queue_test PRIVATE
+  raftkv_common
+  GTest::gtest_main
+)
+
+add_executable(config_file_test tests/config_file_test.cc)
+target_link_libraries(config_file_test PRIVATE
   raftkv_common
   GTest::gtest_main
 )
@@ -617,6 +624,7 @@ gtest_discover_tests(common_test)
 gtest_discover_tests(common_coding_test)
 gtest_discover_tests(common_logger_test)
 gtest_discover_tests(common_mpsc_queue_test)
+gtest_discover_tests(config_file_test)
 gtest_discover_tests(buffer_test)
 gtest_discover_tests(poller_test)
 gtest_discover_tests(event_loop_test)

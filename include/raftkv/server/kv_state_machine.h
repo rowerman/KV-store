@@ -15,9 +15,15 @@ class KVStateMachine final : public StateMachine {
  public:
   // storage 必须非空，且生命周期长于本对象。
   explicit KVStateMachine(StorageEngine* storage);
+  KVStateMachine(
+      StorageEngine* storage,
+      std::string session_table_path);
 
   Status Apply(
       uint64_t log_index, const std::string& command) override;
+
+  // 从节点数据目录加载持久化去重水位。
+  Status LoadSessionTable();
 
   Status TakeSnapshot(
       uint64_t last_index, const std::string& directory) override;
@@ -25,7 +31,10 @@ class KVStateMachine final : public StateMachine {
   Status LoadSnapshot(const std::string& directory) override;
 
  private:
+  Status PersistSessionTable();
+
   StorageEngine* storage_;
+  std::string session_table_path_;
   SessionTable session_table_;
 };
 

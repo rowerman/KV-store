@@ -185,7 +185,8 @@ del demo-1
 
 `--config=PATH` 加载 key=value 格式的完整运行配置。配置档必须包含所有 RPC、TCP、
 Raft、RaftLog、LSM 和 Group Commit 参数；缺项、重复项或未知项都会被拒绝。节点 ID、
-地址、Peer 列表和数据目录仍由命令行提供。
+地址、Peer 列表和数据目录仍由命令行提供。运行参数按“默认值、配置文件、命令行”
+的顺序覆盖，因此命令行显式给出的 `--rpc-io-threads` 优先于配置文件。
 
 [`docs/bench/benchmark-profile.conf`](docs/bench/benchmark-profile.conf) 是一份可直接加载的
 完整配置示例。正式基准必须让服务端和 `kv_bench` 使用同一份配置。各字段含义和服务端

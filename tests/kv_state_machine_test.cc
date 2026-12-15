@@ -306,6 +306,38 @@ TEST(KVStateMachineTest, AppliesBatchAndDeduplicatesWholeCommand) {
   EXPECT_EQ(value, "lock-value");
 }
 
+TEST(KVStateMachineTest, PersistsSessionDeduplicationAcrossRestart) {
+  TempDir directory;
+  const std::string session_path =
+      directory.Path("session_table.bin");
+  const std::vector<proto::KvWrite> writes{
+      MakeWrite(proto::KV_COMMAND_TYPE_PUT, "a", "first"),
+  };
+  const std::vector<proto::KvWriteCondition> conditions{
+      MakeCondition(
+          proto::KV_WRITE_CONDITION_TYPE_KEY_NOT_EXISTS, "a"),
+  };
+  const std::string command =
+      EncodeConditionalCommand(9, 1, writes, conditions);
+
+  {
+    std::unique_ptr<LSMTree> tree;
+    ASSERT_TRUE(
+        LSMTree::Open(directory.Path("db"), &tree).ok());
+    KVStateMachine machine(tree.get(), session_path);
+    ASSERT_TRUE(machine.Apply(1, command).ok());
+  }
+
+  std::unique_ptr<LSMTree> tree;
+  ASSERT_TRUE(LSMTree::Open(directory.Path("db"), &tree).ok());
+  KVStateMachine restored(tree.get(), session_path);
+  ASSERT_TRUE(restored.LoadSessionTable().ok());
+  EXPECT_TRUE(restored.Apply(1, command).ok());
+  std::string value;
+  ASSERT_TRUE(tree->Get("a", &value).ok());
+  EXPECT_EQ(value, "first");
+}
+
 TEST(KVStateMachineTest, RejectsMalformedBatchCommands) {
   TempDir directory;
   std::unique_ptr<LSMTree> tree;
